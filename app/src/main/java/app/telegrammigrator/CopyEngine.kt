@@ -12,7 +12,7 @@ import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
 
-internal data class ChatOption(val id: Long, val title: String)
+internal data class ChatOption(val id: Long, val title: String, val isForum: Boolean)
 internal data class TopicOption(val id: Int, val title: String)
 
 internal data class CopyConfig(
