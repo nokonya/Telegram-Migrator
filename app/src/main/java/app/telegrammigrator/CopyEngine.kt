@@ -12,7 +12,15 @@ import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
 
-internal data class ChatOption(val id: Long, val title: String, val isForum: Boolean)
+internal data class ChatOption(
+    val id: Long,
+    val title: String,
+    val isForum: Boolean,
+    val isChannel: Boolean = false
+) {
+    val displayTitle: String
+        get() = (if (isChannel) "📢 " else if (isForum) "🗂 " else "👥 ") + title
+}
 internal data class TopicOption(val id: Int, val title: String)
 
 internal data class CopyConfig(
@@ -510,7 +518,7 @@ internal class CopyEngine(
 
     private fun validateConfig(config: CopyConfig) {
         require(config.sourceChatId != 0L && config.destinationChatId != 0L) {
-            "Выбери исходную и целевую группу"
+            "Выбери исходный и целевой чат"
         }
         require(config.sourceChatId != config.destinationChatId) {
             "Выбери другую группу назначения. Копирование в ту же группу запрещено, чтобы не создавать дубликаты."
