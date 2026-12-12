@@ -441,11 +441,25 @@ internal class CopyEngine(
         var end = minOf(start + requestedSize.coerceIn(1, 100), items.size)
         if (end < items.size) {
             val albumId = items[end - 1].albumId
-            if (albumId != 0L) {
-                while (end < items.size && items[end].albumId == albumId && end - start < 100) end++
+            if (albumId != 0L && items[end].albumId == albumId) {
+                var albumStart = end - 1
+                while (albumStart > start && items[albumStart - 1].albumId == albumId) {
+                    albumStart--
+                }
+
+                var albumEnd = end
+                while (albumEnd < items.size && items[albumEnd].albumId == albumId) {
+                    albumEnd++
+                }
+
+                if (albumStart > start) {
+                    end = albumStart
+                } else if (albumEnd - start <= 100) {
+                    end = albumEnd
+                }
             }
         }
-        return end
+        return maxOf(start + 1, end)
     }
 
     private fun isSelectedContent(content: TdApi.MessageContent, config: CopyConfig): Boolean = when (content) {
