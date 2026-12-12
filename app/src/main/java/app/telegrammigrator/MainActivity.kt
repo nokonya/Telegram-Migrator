@@ -34,6 +34,10 @@ class MainActivity : ComponentActivity() {
             ArchiveApp(
                 onConnect = { apiId, apiHash, phone, onState, onChats ->
                     lifecycleScope.launch {
+                        if (copyJob?.isActive == true) {
+                            onState("Сначала останови текущее копирование")
+                            return@launch
+                        }
                         try {
                             tdClient?.close()
                             val client = TdClient(
@@ -125,6 +129,7 @@ class MainActivity : ComponentActivity() {
                 },
                 onCode = { code ->
                     lifecycleScope.launch {
+                        if (copyJob?.isActive == true) return@launch
                         try {
                             tdClient?.send(TdApi.CheckAuthenticationCode(code))
                         } catch (_: Exception) {
@@ -134,6 +139,7 @@ class MainActivity : ComponentActivity() {
                 },
                 onPassword = { password ->
                     lifecycleScope.launch {
+                        if (copyJob?.isActive == true) return@launch
                         try {
                             tdClient?.send(TdApi.CheckAuthenticationPassword(password))
                         } catch (_: Exception) {
@@ -143,6 +149,10 @@ class MainActivity : ComponentActivity() {
                 },
                 onLoadTopics = { chat, onTopics, onError ->
                     lifecycleScope.launch {
+                        if (copyJob?.isActive == true) {
+                            onError("Не загружай темы во время копирования")
+                            return@launch
+                        }
                         if (!chat.isForum) {
                             onTopics(emptyList())
                         } else {
@@ -270,6 +280,8 @@ private fun ArchiveApp(
     var destinationChat by remember { mutableStateOf<ChatOption?>(null) }
     var sourceTopics by remember { mutableStateOf(emptyList<TopicOption>()) }
     var destinationTopics by remember { mutableStateOf(emptyList<TopicOption>()) }
+    var sourceTopicsLoading by remember { mutableStateOf(false) }
+    var destinationTopicsLoading by remember { mutableStateOf(false) }
     var sourceTopicId by remember { mutableIntStateOf(0) }
     var destinationTopicId by remember { mutableIntStateOf(0) }
 
@@ -374,7 +386,8 @@ private fun ArchiveApp(
                                     })
                                 }
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !running
                         ) {
                             Text("Подключить")
                         }
@@ -386,7 +399,8 @@ private fun ArchiveApp(
                         )
                         OutlinedButton(
                             onClick = { onCode(code) },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !running
                         ) { Text("Подтвердить код") }
                         OutlinedTextField(
                             value = password,
@@ -397,7 +411,8 @@ private fun ArchiveApp(
                         )
                         OutlinedButton(
                             onClick = { onPassword(password) },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !running
                         ) { Text("Подтвердить пароль") }
                     }
                 }
@@ -411,7 +426,7 @@ private fun ArchiveApp(
                         OutlinedButton(
                             onClick = { showSourceChats = true },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = chats.isNotEmpty()
+                            enabled = chats.isNotEmpty() && !running
                         ) {
                             Text(sourceChat?.title ?: "Выбрать исходную группу")
                         }
@@ -419,9 +434,9 @@ private fun ArchiveApp(
                             OutlinedButton(
                                 onClick = { showSourceTopics = true },
                                 modifier = Modifier.fillMaxWidth(),
-                                enabled = sourceChat?.isForum == true
+                                enabled = sourceChat?.isForum == true && !sourceTopicsLoading && !running
                             ) {
-                                Text(sourceLabel)
+                                Text(if (sourceTopicsLoading) "Загрузка тем…" else sourceLabel)
                             }
                             if (sourceChat?.isForum == true) {
                                 Text(
@@ -444,7 +459,7 @@ private fun ArchiveApp(
                         OutlinedButton(
                             onClick = { showDestinationChats = true },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = chats.isNotEmpty()
+                            enabled = chats.isNotEmpty() && !running
                         ) {
                             Text(destinationChat?.title ?: "Выбрать группу назначения")
                         }
@@ -452,9 +467,9 @@ private fun ArchiveApp(
                             OutlinedButton(
                                 onClick = { showDestinationTopics = true },
                                 modifier = Modifier.fillMaxWidth(),
-                                enabled = destinationTopics.isNotEmpty()
+                                enabled = destinationTopics.isNotEmpty() && !destinationTopicsLoading && !running
                             ) {
-                                Text(destinationLabel)
+                                Text(if (destinationTopicsLoading) "Загрузка тем…" else destinationLabel)
                             }
                             Text(
                                 "Все выбранные сообщения будут помещены в одну указанную тему назначения.",
@@ -601,7 +616,8 @@ private fun ArchiveApp(
                             },
                             modifier = Modifier.fillMaxWidth(),
                             enabled = connected && !running && permissionConfirmed &&
-                                sourceChat != null && destinationChat != null
+                                sourceChat?.let { !it.isForum || (sourceTopics.isNotEmpty() && !sourceTopicsLoading) } == true &&
+                                destinationChat?.let { !it.isForum || (destinationTopics.isNotEmpty() && destinationTopicId > 0 && !destinationTopicsLoading) } == true
                         ) {
                             Text("Начать копирование")
                         }
@@ -680,13 +696,20 @@ private fun ArchiveApp(
                     sourceChat = selected
                     sourceTopics = emptyList()
                     sourceTopicId = 0
+                    sourceTopicsLoading = selected?.isForum == true
                     if (selected != null) {
                         onLoadTopics(selected, { values ->
-                            sourceTopics = values
-                            sourceTopicId = 0
+                            if (sourceChat?.id == selected.id) {
+                                sourceTopics = values
+                                sourceTopicId = 0
+                                sourceTopicsLoading = false
+                            }
                         }, { error ->
-                            sourceTopics = emptyList()
-                            status = "Темы источника не загружены: " + error
+                            if (sourceChat?.id == selected.id) {
+                                sourceTopics = emptyList()
+                                sourceTopicsLoading = false
+                                status = "Темы источника не загружены: " + error
+                            }
                         })
                     }
                 },
@@ -704,14 +727,21 @@ private fun ArchiveApp(
                     destinationChat = selected
                     destinationTopics = emptyList()
                     destinationTopicId = 0
+                    destinationTopicsLoading = selected?.isForum == true
                     if (selected != null) {
                         onLoadTopics(selected, { values ->
-                            destinationTopics = values
-                            destinationTopicId = values.firstOrNull { it.id == 1 }?.id
-                                ?: values.firstOrNull()?.id ?: 0
+                            if (destinationChat?.id == selected.id) {
+                                destinationTopics = values
+                                destinationTopicId = values.firstOrNull { it.id == 1 }?.id
+                                    ?: values.firstOrNull()?.id ?: 0
+                                destinationTopicsLoading = false
+                            }
                         }, { error ->
-                            destinationTopics = emptyList()
-                            status = "Темы назначения не загружены: " + error
+                            if (destinationChat?.id == selected.id) {
+                                destinationTopics = emptyList()
+                                destinationTopicsLoading = false
+                                status = "Темы назначения не загружены: " + error
+                            }
                         })
                     }
                 },
