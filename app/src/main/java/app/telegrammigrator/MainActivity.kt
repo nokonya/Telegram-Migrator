@@ -63,27 +63,43 @@ class MainActivity : ComponentActivity() {
 
                                         if (auth is TdApi.AuthorizationStateReady) {
                                             try {
-                                                val result: TdApi.Chats = client.send(
-                                                    TdApi.GetChats(TdApi.ChatListMain(), 100)
+                                                val chatIds = linkedSetOf<Long>()
+                                                val chatLists = listOf<TdApi.ChatList>(
+                                                    TdApi.ChatListMain(),
+                                                    TdApi.ChatListArchive()
                                                 )
-                                                val loaded = mutableListOf<ChatOption>()
-                                                for (chatId in result.chatIds) {
+                                                for (chatList in chatLists) {
                                                     try {
-                                                        val chat: TdApi.Chat = client.send(TdApi.GetChat(chatId))
-                                                        var forum = false
-                                                        val chatType = chat.type
-                                                        if (chatType is TdApi.ChatTypeSupergroup) {
-                                                            val supergroup: TdApi.Supergroup = client.send(
-                                                                TdApi.GetSupergroup(chatType.supergroupId)
-                                                            )
-                                                            forum = supergroup.isForum
-                                                        }
-                                                        loaded.add(ChatOption(chat.id, chat.title, forum))
+                                                        val page: TdApi.Chats = client.send(TdApi.GetChats(chatList, 100))
+                                                        chatIds.addAll(page.chatIds.toList())
                                                     } catch (_: Exception) {
-                                                        // An inaccessible chat is omitted without aborting the list.
+                                                        // A missing archive list must not hide the main chat list.
                                                     }
                                                 }
-                                                onChats(loaded)
+
+                                                val loaded = mutableListOf<ChatOption>()
+                                                for (chatId in chatIds) {
+                                                    try {
+                                                        val chat: TdApi.Chat = client.send(TdApi.GetChat(chatId))
+                                                        when (val chatType = chat.type) {
+                                                            is TdApi.ChatTypeBasicGroup -> {
+                                                                loaded.add(ChatOption(chat.id, chat.title, false))
+                                                            }
+                                                            is TdApi.ChatTypeSupergroup -> {
+                                                                if (!chatType.isChannel) {
+                                                                    val supergroup: TdApi.Supergroup = client.send(
+                                                                        TdApi.GetSupergroup(chatType.supergroupId)
+                                                                    )
+                                                                    loaded.add(ChatOption(chat.id, chat.title, supergroup.isForum))
+                                                                }
+                                                            }
+                                                            else -> Unit
+                                                        }
+                                                    } catch (_: Exception) {
+                                                        // An inaccessible or non-group chat is ignored.
+                                                    }
+                                                }
+                                                onChats(loaded.sortedBy { it.title.lowercase() })
                                             } catch (e: Exception) {
                                                 onState("Ошибка загрузки чатов: " + (e.message ?: "неизвестная ошибка"))
                                             }
@@ -93,7 +109,15 @@ class MainActivity : ComponentActivity() {
                             }
 
                             client.awaitInit()
-                            client.send(TdApi.SetAuthenticationPhoneNumber(phone, null))
+                            var currentAuthState: TdApi.AuthorizationState =
+                                client.send(TdApi.GetAuthorizationState())
+                            if (currentAuthState is TdApi.AuthorizationStateWaitEncryptionKey) {
+                                client.send(TdApi.CheckDatabaseEncryptionKey(ByteArray(0)))
+                                currentAuthState = client.send(TdApi.GetAuthorizationState())
+                            }
+                            if (currentAuthState is TdApi.AuthorizationStateWaitPhoneNumber) {
+                                client.send(TdApi.SetAuthenticationPhoneNumber(phone, null))
+                            }
                         } catch (e: Exception) {
                             onState("Ошибка: " + (e.message ?: "неизвестная ошибка"))
                         }
