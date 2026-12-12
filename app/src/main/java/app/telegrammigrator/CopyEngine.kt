@@ -176,7 +176,7 @@ internal class CopyCheckpointStore(context: Context) {
         check(
             prefs.edit()
                 .putString("config", config.toJson())
-                .putLong("lastCopiedMessageId", 0L)
+                .putLong("lastCopiedMessageId", if (config.preserveMessageOrder) 0L else Long.MAX_VALUE)
                 .putInt("copiedCount", 0)
                 .putInt("skippedCount", 0)
                 .putLong("inflightFirst", 0L)
@@ -200,9 +200,16 @@ internal class CopyCheckpointStore(context: Context) {
     }
 
     fun markBatchCompleted(lastId: Long, copied: Int, skipped: Int) {
+        val currentCursor = lastCopiedMessageId()
+        val preserveOrder = loadConfig()?.preserveMessageOrder != false
+        val nextCursor = if (preserveOrder) {
+            maxOf(currentCursor, lastId)
+        } else {
+            minOf(currentCursor, lastId)
+        }
         check(
             prefs.edit()
-                .putLong("lastCopiedMessageId", maxOf(lastCopiedMessageId(), lastId))
+                .putLong("lastCopiedMessageId", nextCursor)
                 .putInt("copiedCount", copiedCount() + copied)
                 .putInt("skippedCount", skippedCount() + skipped)
                 .putLong("inflightFirst", 0L)
@@ -380,7 +387,12 @@ internal class CopyEngine(
 
                 for (message in messages) {
                     scanned++
-                    if (message.id <= lastCopiedId || !seen.add(message.id)) continue
+                    val alreadyPassed = if (config.preserveMessageOrder) {
+                        message.id <= lastCopiedId
+                    } else {
+                        message.id >= lastCopiedId
+                    }
+                    if (alreadyPassed || !seen.add(message.id)) continue
                     if (fromDate != null && message.date.toLong() < fromDate) continue
                     if (toDateExclusive != null && message.date.toLong() >= toDateExclusive) continue
                     if (!isSelectedContent(message.content, config)) continue
