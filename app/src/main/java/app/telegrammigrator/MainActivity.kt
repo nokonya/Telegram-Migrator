@@ -21,63 +21,93 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MigratorApp() {
-    var source by remember { mutableStateOf("Не выбрана") }
-    var destination by remember { mutableStateOf("Не выбрана") }
-    var mediaOnly by remember { mutableStateOf(false) }
     var photos by remember { mutableStateOf(true) }
     var videos by remember { mutableStateOf(true) }
     var files by remember { mutableStateOf(false) }
     var preserveOrder by remember { mutableStateOf(true) }
-    var showNotice by remember { mutableStateOf(false) }
 
     MaterialTheme(colorScheme = darkColorScheme()) {
         Scaffold(
-            topBar = { TopAppBar(title = { Text("Telegram Migrator") }) }
+            topBar = { TopAppBar(title = { Text("Unofficial Chat Archive") }) }
         ) { padding ->
             Column(
-                Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+                Modifier
+                    .padding(padding)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 ElevatedCard {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Подготовка переноса", style = MaterialTheme.typography.titleLarge)
-                        Text("Начальная версия интерфейса. Подключение Telegram и отправка сообщений ещё не реализованы.")
-                        LinearProgressIndicator(progress = { 0.15f }, modifier = Modifier.fillMaxWidth())
-                        Text("Этап 1 из 6 · каркас приложения")
+                    Column(
+                        Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Подготовка резервной копии", style = MaterialTheme.typography.titleLarge)
+                        Text("Версия 0.2.0 · экран предварительной настройки")
+                        LinearProgressIndicator(
+                            progress = { 0.25f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text("Этап 1 из 4 · подготовка и проверка")
                     }
                 }
-                Text("Источник", style = MaterialTheme.typography.titleMedium)
-                OutlinedButton(onClick = { source = "Выбор появится после подключения Telegram" }, modifier = Modifier.fillMaxWidth()) {
-                    Text(source)
+
+                ElevatedCard {
+                    Column(
+                        Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Важно для аккаунта", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Это неофициальный клиентский проект. Telegram предупреждает, " +
+                                "что аккаунты, входящие через сторонние API-клиенты, могут " +
+                                "попадать под дополнительное наблюдение."
+                        )
+                        Text(
+                            "Массовая пересылка тысяч сообщений может вызвать FLOOD_WAIT. " +
+                                "Приложение не должно обходить эту паузу или автоматически " +
+                                "повторять запросы. Использование API для флуда или спама " +
+                                "может привести к постоянной блокировке."
+                        )
+                        Text(
+                            "Поэтому вход в аккаунт и отправка сообщений в этой версии " +
+                                "отключены. Сначала будет реализован просмотр групп и тем."
+                        )
+                    }
                 }
-                Text("Группа назначения", style = MaterialTheme.typography.titleMedium)
-                OutlinedButton(onClick = { destination = "Выбор появится после подключения Telegram" }, modifier = Modifier.fillMaxWidth()) {
-                    Text(destination)
+
+                Text("Планируемые параметры копии", style = MaterialTheme.typography.titleMedium)
+                Text("Эти переключатели пока демонстрационные: они не запускают перенос.")
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Checkbox(photos, { photos = it })
+                    Text("Фото")
                 }
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Checkbox(videos, { videos = it })
+                    Text("Видео")
+                }
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Checkbox(files, { files = it })
+                    Text("Документы и другие файлы")
+                }
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Checkbox(preserveOrder, { preserveOrder = it })
+                    Text("Сохранять порядок сообщений")
+                }
+
                 HorizontalDivider()
-                Text("Что переносить", style = MaterialTheme.typography.titleMedium)
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Checkbox(photos, { photos = it }); Text("Фото")
-                }
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Checkbox(videos, { videos = it }); Text("Видео")
-                }
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Checkbox(files, { files = it }); Text("Документы и другие файлы")
-                }
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Checkbox(preserveOrder, { preserveOrder = it }); Text("Сохранять порядок сообщений")
-                }
-                HorizontalDivider()
-                Text("Перед запуском", style = MaterialTheme.typography.titleMedium)
-                Text("Перенос будет доступен только для материалов, которые тебе разрешено копировать, и при наличии необходимых прав в группе назначения.")
-                Button(onClick = { showNotice = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Проверить настройки")
-                }
-                if (showNotice) {
-                    AssistChip(onClick = { showNotice = false }, label = { Text("Проверка: Telegram API ещё не подключён") })
-                }
-                Text("Версия 0.1.0 · APK будет собираться автоматически через GitHub Actions", style = MaterialTheme.typography.bodySmall)
+                Text("Следующий этап", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "После отдельного решения о риске неофициальной авторизации можно " +
+                        "добавить подключение TDLib и только чтение списка групп и форумных тем. " +
+                        "Автоматическая пересылка 21 000 сообщений не включается."
+                )
+                Text(
+                    "Не отправляй коды входа, API hash или файлы сессии другим людям. " +
+                        "Данные авторизации не должны попадать в GitHub.",
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
     }
