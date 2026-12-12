@@ -1,0 +1,492 @@
+package app.telegrammigrator
+
+import android.content.Context
+import io.github.tdlibandroid.ktx.TdClient
+import io.github.tdlibandroid.ktx.TdException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import org.drinkless.tdlib.TdApi
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.LocalDate
+import java.time.ZoneId
+
+internal data class ChatOption(val id: Long, val title: String)
+internal data class TopicOption(val id: Int, val title: String)
+
+internal data class CopyConfig(
+    val sourceChatId: Long,
+    val sourceChatTitle: String,
+    val sourceIsForum: Boolean,
+    val sourceTopicId: Int,
+    val sourceTopicIds: List<Int>,
+    val sourceTopicTitle: String,
+    val destinationChatId: Long,
+    val destinationChatTitle: String,
+    val destinationTopicId: Int,
+    val destinationTopicTitle: String,
+    val dateFrom: String,
+    val dateTo: String,
+    val copyText: Boolean,
+    val copyPhotos: Boolean,
+    val copyVideos: Boolean,
+    val copyDocuments: Boolean,
+    val copyAudio: Boolean,
+    val copyStickers: Boolean,
+    val copyOther: Boolean,
+    val removeCaptions: Boolean,
+    val disableNotifications: Boolean,
+    val batchSize: Int,
+    val delaySeconds: Int
+) {
+    fun toJson(): String {
+        val ids = JSONArray()
+        sourceTopicIds.forEach { ids.put(it) }
+        return JSONObject()
+            .put("sourceChatId", sourceChatId)
+            .put("sourceChatTitle", sourceChatTitle)
+            .put("sourceIsForum", sourceIsForum)
+            .put("sourceTopicId", sourceTopicId)
+            .put("sourceTopicIds", ids)
+            .put("sourceTopicTitle", sourceTopicTitle)
+            .put("destinationChatId", destinationChatId)
+            .put("destinationChatTitle", destinationChatTitle)
+            .put("destinationTopicId", destinationTopicId)
+            .put("destinationTopicTitle", destinationTopicTitle)
+            .put("dateFrom", dateFrom)
+            .put("dateTo", dateTo)
+            .put("copyText", copyText)
+            .put("copyPhotos", copyPhotos)
+            .put("copyVideos", copyVideos)
+            .put("copyDocuments", copyDocuments)
+            .put("copyAudio", copyAudio)
+            .put("copyStickers", copyStickers)
+            .put("copyOther", copyOther)
+            .put("removeCaptions", removeCaptions)
+            .put("disableNotifications", disableNotifications)
+            .put("batchSize", batchSize)
+            .put("delaySeconds", delaySeconds)
+            .toString()
+    }
+
+    companion object {
+        fun fromJson(value: String): CopyConfig? = try {
+            val j = JSONObject(value)
+            val ids = j.optJSONArray("sourceTopicIds") ?: JSONArray()
+            CopyConfig(
+                sourceChatId = j.getLong("sourceChatId"),
+                sourceChatTitle = j.optString("sourceChatTitle"),
+                sourceIsForum = j.optBoolean("sourceIsForum"),
+                sourceTopicId = j.optInt("sourceTopicId"),
+                sourceTopicIds = (0 until ids.length()).map { ids.getInt(it) },
+                sourceTopicTitle = j.optString("sourceTopicTitle"),
+                destinationChatId = j.getLong("destinationChatId"),
+                destinationChatTitle = j.optString("destinationChatTitle"),
+                destinationTopicId = j.optInt("destinationTopicId"),
+                destinationTopicTitle = j.optString("destinationTopicTitle"),
+                dateFrom = j.optString("dateFrom"),
+                dateTo = j.optString("dateTo"),
+                copyText = j.optBoolean("copyText", true),
+                copyPhotos = j.optBoolean("copyPhotos", true),
+                copyVideos = j.optBoolean("copyVideos", true),
+                copyDocuments = j.optBoolean("copyDocuments", true),
+                copyAudio = j.optBoolean("copyAudio", true),
+                copyStickers = j.optBoolean("copyStickers", true),
+                copyOther = j.optBoolean("copyOther", true),
+                removeCaptions = j.optBoolean("removeCaptions"),
+                disableNotifications = j.optBoolean("disableNotifications", true),
+                batchSize = j.optInt("batchSize", 50).coerceIn(1, 100),
+                delaySeconds = j.optInt("delaySeconds", 1).coerceIn(0, 60)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+internal data class CopyProgress(
+    val phase: String,
+    val scanned: Int,
+    val eligible: Int,
+    val copied: Int,
+    val skipped: Int,
+    val status: String
+)
+
+internal data class CopySummary(val eligible: Int, val copied: Int, val skipped: Int)
+
+internal class CopyControl {
+    @Volatile private var paused = false
+    @Volatile private var cancelled = false
+    @Volatile private var gate = CompletableDeferred<Unit>().apply { complete(Unit) }
+
+    @Synchronized
+    fun pause() {
+        if (!paused && !cancelled) {
+            paused = true
+            gate = CompletableDeferred()
+        }
+    }
+
+    @Synchronized
+    fun resume() {
+        paused = false
+        gate.complete(Unit)
+    }
+
+    @Synchronized
+    fun cancel() {
+        cancelled = true
+        paused = false
+        gate.complete(Unit)
+    }
+
+    suspend fun checkpoint() {
+        while (true) {
+            if (cancelled) throw CancellationException("Копирование остановлено")
+            val currentGate = synchronized(this) { gate }
+            currentGate.await()
+            if (cancelled) throw CancellationException("Копирование остановлено")
+            if (!paused) return
+        }
+    }
+}
+
+internal class CopyCheckpointStore(context: Context) {
+    private val prefs = context.getSharedPreferences("telegram_copy_checkpoint", Context.MODE_PRIVATE)
+
+    fun loadConfig(): CopyConfig? = prefs.getString("config", null)?.let(CopyConfig::fromJson)
+    fun hasActiveJob(): Boolean = loadConfig() != null && !prefs.getBoolean("complete", false)
+    fun isComplete(): Boolean = prefs.getBoolean("complete", false)
+    fun hasUnconfirmedBatch(): Boolean = prefs.getLong("inflightFirst", 0L) != 0L
+    fun unconfirmedRange(): Pair<Long, Long>? {
+        val first = prefs.getLong("inflightFirst", 0L)
+        val last = prefs.getLong("inflightLast", 0L)
+        return if (first > 0L && last >= first) first to last else null
+    }
+    fun lastCopiedMessageId(): Long = prefs.getLong("lastCopiedMessageId", 0L)
+    fun copiedCount(): Int = prefs.getInt("copiedCount", 0)
+    fun skippedCount(): Int = prefs.getInt("skippedCount", 0)
+
+    fun startNew(config: CopyConfig) {
+        check(
+            prefs.edit()
+                .putString("config", config.toJson())
+                .putLong("lastCopiedMessageId", 0L)
+                .putInt("copiedCount", 0)
+                .putInt("skippedCount", 0)
+                .putLong("inflightFirst", 0L)
+                .putLong("inflightLast", 0L)
+                .putBoolean("complete", false)
+                .commit()
+        ) { "Не удалось сохранить параметры задачи" }
+    }
+
+    fun markBatchStarted(firstId: Long, lastId: Long) {
+        check(
+            prefs.edit()
+                .putLong("inflightFirst", firstId)
+                .putLong("inflightLast", lastId)
+                .commit()
+        ) { "Не удалось сохранить контрольную точку перед отправкой" }
+    }
+
+    fun clearUnconfirmedBatch() {
+        prefs.edit().putLong("inflightFirst", 0L).putLong("inflightLast", 0L).commit()
+    }
+
+    fun markBatchCompleted(lastId: Long, copied: Int, skipped: Int) {
+        check(
+            prefs.edit()
+                .putLong("lastCopiedMessageId", maxOf(lastCopiedMessageId(), lastId))
+                .putInt("copiedCount", copiedCount() + copied)
+                .putInt("skippedCount", skippedCount() + skipped)
+                .putLong("inflightFirst", 0L)
+                .putLong("inflightLast", 0L)
+                .commit()
+        ) { "Не удалось сохранить прогресс после отправки" }
+    }
+
+    fun markComplete() {
+        prefs.edit().putBoolean("complete", true).commit()
+    }
+
+    fun clear() {
+        prefs.edit().clear().commit()
+    }
+}
+
+internal class CopyEngine(
+    private val client: TdClient,
+    private val checkpoint: CopyCheckpointStore
+) {
+    private data class MessageRef(val id: Long, val albumId: Long)
+
+    suspend fun run(
+        config: CopyConfig,
+        resetProgress: Boolean,
+        allowRetryOfUnconfirmedBatch: Boolean,
+        control: CopyControl,
+        onProgress: suspend (CopyProgress) -> Unit
+    ): CopySummary {
+        validateConfig(config)
+
+        if (resetProgress) {
+            checkpoint.startNew(config)
+        } else {
+            require(checkpoint.loadConfig()?.toJson() == config.toJson()) {
+                "Сохранённая задача не совпадает с настройками. Начни новую задачу."
+            }
+            if (checkpoint.hasUnconfirmedBatch()) {
+                require(allowRetryOfUnconfirmedBatch) {
+                    "Предыдущая пачка могла отправиться до закрытия приложения. Проверь назначение и отдельно подтверди повтор."
+                }
+                checkpoint.clearUnconfirmedBatch()
+            }
+        }
+
+        val candidates = scanHistory(config, checkpoint.lastCopiedMessageId(), control, onProgress)
+        val copiedBefore = checkpoint.copiedCount()
+        val skippedBefore = checkpoint.skippedCount()
+
+        if (candidates.isEmpty()) {
+            checkpoint.markComplete()
+            val summary = CopySummary(0, copiedBefore, skippedBefore)
+            onProgress(CopyProgress("Готово", 0, 0, summary.copied, summary.skipped, "Новых подходящих сообщений нет"))
+            return summary
+        }
+
+        var index = 0
+        var copiedNow = 0
+        var skippedNow = 0
+        while (index < candidates.size) {
+            control.checkpoint()
+            val end = chooseBatchEnd(candidates, index, config.batchSize)
+            val batch = candidates.subList(index, end)
+            val ids = batch.map { it.id }
+            val firstId = ids.first()
+            val lastId = ids.last()
+            checkpoint.markBatchStarted(firstId, lastId)
+
+            val request = TdApi.ForwardMessages().apply {
+                chatId = config.destinationChatId
+                topicId = if (config.destinationTopicId > 0) {
+                    TdApi.MessageTopicForum(config.destinationTopicId)
+                } else {
+                    null
+                }
+                fromChatId = config.sourceChatId
+                messageIds = ids.toLongArray()
+                options = TdApi.MessageSendOptions().apply {
+                    disableNotification = config.disableNotifications
+                }
+                sendCopy = true
+                removeCaption = config.removeCaptions
+            }
+
+            val result = sendRespectingFloodWait(
+                request = request,
+                control = control,
+                scanned = candidates.size,
+                copied = copiedBefore + copiedNow,
+                skipped = skippedBefore + skippedNow,
+                onProgress = onProgress
+            )
+            val accepted = result.messages.size
+            val rejected = (ids.size - accepted).coerceAtLeast(0)
+            checkpoint.markBatchCompleted(lastId, accepted, rejected)
+            copiedNow += accepted
+            skippedNow += rejected
+            index = end
+
+            onProgress(
+                CopyProgress(
+                    "Копирование", candidates.size, candidates.size,
+                    copiedBefore + copiedNow, skippedBefore + skippedNow,
+                    "Обработано " + index + " из " + candidates.size + " сообщений"
+                )
+            )
+            if (index < candidates.size && config.delaySeconds > 0) {
+                delay(config.delaySeconds * 1_000L)
+            }
+        }
+
+        checkpoint.markComplete()
+        val summary = CopySummary(candidates.size, copiedBefore + copiedNow, skippedBefore + skippedNow)
+        onProgress(
+            CopyProgress("Готово", candidates.size, candidates.size, summary.copied, summary.skipped, "Задача завершена")
+        )
+        return summary
+    }
+
+    private suspend fun scanHistory(
+        config: CopyConfig,
+        lastCopiedId: Long,
+        control: CopyControl,
+        onProgress: suspend (CopyProgress) -> Unit
+    ): List<MessageRef> {
+        val fromDate = dateBoundary(config.dateFrom, false)
+        val toDateExclusive = dateBoundary(config.dateTo, true)
+        val topicIds = when {
+            !config.sourceIsForum -> listOf(0)
+            config.sourceTopicId > 0 -> listOf(config.sourceTopicId)
+            else -> config.sourceTopicIds
+        }
+        require(topicIds.isNotEmpty()) { "Не загружен список тем исходной супергруппы" }
+
+        val found = ArrayList<MessageRef>()
+        val seen = HashSet<Long>()
+        var scanned = 0
+
+        for (topicId in topicIds) {
+            var cursor = 0L
+            while (true) {
+                control.checkpoint()
+                val page: TdApi.Messages = if (topicId > 0) {
+                    client.send(
+                        TdApi.GetForumTopicHistory().apply {
+                            chatId = config.sourceChatId
+                            forumTopicId = topicId
+                            fromMessageId = cursor
+                            offset = 0
+                            limit = 100
+                        }
+                    )
+                } else {
+                    client.send(
+                        TdApi.GetChatHistory().apply {
+                            chatId = config.sourceChatId
+                            fromMessageId = cursor
+                            offset = 0
+                            limit = 100
+                            onlyLocal = false
+                        }
+                    )
+                }
+
+                val messages = page.messages
+                if (messages.isEmpty()) break
+                val minId = messages.minOf { it.id }
+
+                for (message in messages) {
+                    scanned++
+                    if (message.id <= lastCopiedId || !seen.add(message.id)) continue
+                    if (fromDate != null && message.date.toLong() < fromDate) continue
+                    if (toDateExclusive != null && message.date.toLong() >= toDateExclusive) continue
+                    if (!isSelectedContent(message.content, config)) continue
+                    found.add(MessageRef(message.id, message.mediaAlbumId))
+                }
+
+                onProgress(
+                    CopyProgress(
+                        "Сканирование", scanned, found.size,
+                        checkpoint.copiedCount(), checkpoint.skippedCount(),
+                        "Просмотрено " + scanned + " сообщений; подходит " + found.size
+                    )
+                )
+
+                if (minId <= 0L || (cursor != 0L && minId >= cursor) || messages.size < 100) break
+                cursor = minId
+            }
+        }
+
+        found.sortBy { it.id }
+        return found
+    }
+
+    private suspend fun sendRespectingFloodWait(
+        request: TdApi.ForwardMessages,
+        control: CopyControl,
+        scanned: Int,
+        copied: Int,
+        skipped: Int,
+        onProgress: suspend (CopyProgress) -> Unit
+    ): TdApi.Messages {
+        while (true) {
+            control.checkpoint()
+            try {
+                return client.send(request)
+            } catch (error: TdException) {
+                val seconds = parseFloodWait(error)
+                    ?: throw error
+                val until = System.currentTimeMillis() + seconds * 1_000L
+                while (System.currentTimeMillis() < until) {
+                    control.checkpoint()
+                    val remaining = ((until - System.currentTimeMillis()).coerceAtLeast(0L) + 999L) / 1_000L
+                    onProgress(
+                        CopyProgress(
+                            "Ожидание Telegram", scanned, scanned, copied, skipped,
+                            "Telegram ограничил частоту запросов. Пауза: " + remaining + " сек."
+                        )
+                    )
+                    delay(minOf(1_000L, (until - System.currentTimeMillis()).coerceAtLeast(1L)))
+                }
+            }
+        }
+    }
+
+    private fun parseFloodWait(error: TdException): Long? {
+        val message = error.message ?: ""
+        val match = Regex("(?:FLOOD_WAIT_|retry after )(\\d+)", RegexOption.IGNORE_CASE).find(message)
+        val parsed = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+        return when {
+            parsed != null && parsed > 0L -> parsed
+            error.isFloodWait && error.floodWaitSeconds > 0L -> error.floodWaitSeconds
+            else -> null
+        }
+    }
+
+    private fun chooseBatchEnd(items: List<MessageRef>, start: Int, requestedSize: Int): Int {
+        var end = minOf(start + requestedSize.coerceIn(1, 100), items.size)
+        if (end < items.size) {
+            val albumId = items[end - 1].albumId
+            if (albumId != 0L) {
+                while (end < items.size && items[end].albumId == albumId && end - start < 100) end++
+            }
+        }
+        return end
+    }
+
+    private fun isSelectedContent(content: TdApi.MessageContent, config: CopyConfig): Boolean = when (content) {
+        is TdApi.MessageText -> config.copyText
+        is TdApi.MessagePhoto -> config.copyPhotos
+        is TdApi.MessageVideo -> config.copyVideos
+        is TdApi.MessageVideoNote -> config.copyVideos
+        is TdApi.MessageDocument -> config.copyDocuments
+        is TdApi.MessageAudio -> config.copyAudio
+        is TdApi.MessageVoiceNote -> config.copyAudio
+        is TdApi.MessageAnimation -> config.copyStickers
+        is TdApi.MessageSticker -> config.copyStickers
+        else -> config.copyOther
+    }
+
+    private fun dateBoundary(value: String, exclusiveEnd: Boolean): Long? {
+        if (value.isBlank()) return null
+        val day = LocalDate.parse(value)
+        val boundary = if (exclusiveEnd) day.plusDays(1) else day
+        return boundary.atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
+    }
+
+    private fun validateConfig(config: CopyConfig) {
+        require(config.sourceChatId != 0L && config.destinationChatId != 0L) {
+            "Выбери исходную и целевую группу"
+        }
+        require(config.sourceChatId != config.destinationChatId) {
+            "Выбери другую группу назначения. Копирование в ту же группу запрещено, чтобы не создавать дубликаты."
+        }
+        require(config.batchSize in 1..100) { "Размер пачки должен быть от 1 до 100" }
+        require(config.delaySeconds in 0..60) { "Пауза между пачками должна быть от 0 до 60 секунд" }
+        require(
+            config.copyText || config.copyPhotos || config.copyVideos || config.copyDocuments ||
+                config.copyAudio || config.copyStickers || config.copyOther
+        ) { "Включи хотя бы один тип сообщений" }
+        if (config.dateFrom.isNotBlank()) LocalDate.parse(config.dateFrom)
+        if (config.dateTo.isNotBlank()) LocalDate.parse(config.dateTo)
+        if (config.dateFrom.isNotBlank() && config.dateTo.isNotBlank()) {
+            require(!LocalDate.parse(config.dateTo).isBefore(LocalDate.parse(config.dateFrom))) {
+                "Конечная дата раньше начальной"
+            }
+        }
+    }
+}
