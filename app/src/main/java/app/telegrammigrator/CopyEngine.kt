@@ -36,6 +36,7 @@ internal data class CopyConfig(
     val copyStickers: Boolean,
     val copyOther: Boolean,
     val removeCaptions: Boolean,
+    val preserveMessageOrder: Boolean,
     val disableNotifications: Boolean,
     val batchSize: Int,
     val delaySeconds: Int
@@ -64,6 +65,7 @@ internal data class CopyConfig(
             .put("copyStickers", copyStickers)
             .put("copyOther", copyOther)
             .put("removeCaptions", removeCaptions)
+            .put("preserveMessageOrder", preserveMessageOrder)
             .put("disableNotifications", disableNotifications)
             .put("batchSize", batchSize)
             .put("delaySeconds", delaySeconds)
@@ -95,6 +97,7 @@ internal data class CopyConfig(
                 copyStickers = j.optBoolean("copyStickers", true),
                 copyOther = j.optBoolean("copyOther", true),
                 removeCaptions = j.optBoolean("removeCaptions"),
+                preserveMessageOrder = j.optBoolean("preserveMessageOrder", true),
                 disableNotifications = j.optBoolean("disableNotifications", true),
                 batchSize = j.optInt("batchSize", 50).coerceIn(1, 100),
                 delaySeconds = j.optInt("delaySeconds", 1).coerceIn(0, 60)
@@ -397,7 +400,11 @@ internal class CopyEngine(
             }
         }
 
-        found.sortBy { it.id }
+        if (config.preserveMessageOrder) {
+            found.sortBy { it.id }
+        } else {
+            found.sortByDescending { it.id }
+        }
         return found
     }
 

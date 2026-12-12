@@ -123,23 +123,62 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 },
-                onCode = { code ->
+                onCode = { code, onResult ->
                     lifecycleScope.launch {
-                        if (copyJob?.isActive == true) return@launch
+                        if (copyJob?.isActive == true) {
+                            onResult("Сначала останови текущее копирование", false)
+                            return@launch
+                        }
+                        val client = tdClient
+                        if (client == null) {
+                            onResult("Сначала подключи Telegram", false)
+                            return@launch
+                        }
                         try {
-                            tdClient?.send(TdApi.CheckAuthenticationCode(code))
-                        } catch (_: Exception) {
-                            // TDLib emits the next authorization state.
+                            client.send(TdApi.CheckAuthenticationCode(code))
+                            onResult("Код принят. Проверяю авторизацию…", true)
+                        } catch (e: Exception) {
+                            onResult("Код не принят: " + (e.message ?: "Telegram отклонил код"), false)
                         }
                     }
                 },
-                onPassword = { password ->
+                onPassword = { password, onResult ->
                     lifecycleScope.launch {
-                        if (copyJob?.isActive == true) return@launch
+                        if (copyJob?.isActive == true) {
+                            onResult("Сначала останови текущее копирование", false)
+                            return@launch
+                        }
+                        val client = tdClient
+                        if (client == null) {
+                            onResult("Сначала подключи Telegram", false)
+                            return@launch
+                        }
                         try {
-                            tdClient?.send(TdApi.CheckAuthenticationPassword(password))
-                        } catch (_: Exception) {
-                            // TDLib emits the next authorization state.
+                            client.send(TdApi.CheckAuthenticationPassword(password))
+                            onResult("Пароль принят. Проверяю авторизацию…", true)
+                        } catch (e: Exception) {
+                            onResult("Пароль не принят: " + (e.message ?: "Telegram отклонил пароль"), false)
+                        }
+                    }
+                },
+                onLogout = { onResult ->
+                    lifecycleScope.launch {
+                        if (copyJob?.isActive == true) {
+                            onResult("Сначала останови текущее копирование", false)
+                            return@launch
+                        }
+                        val client = tdClient
+                        if (client == null) {
+                            onResult("Аккаунт уже отключён", false)
+                            return@launch
+                        }
+                        try {
+                            client.send(TdApi.LogOut())
+                            client.close()
+                            if (tdClient === client) tdClient = null
+                            onResult("Выход из аккаунта выполнен", true)
+                        } catch (e: Exception) {
+                            onResult("Не удалось выйти: " + (e.message ?: "ошибка Telegram"), false)
                         }
                     }
                 },
@@ -245,8 +284,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun ArchiveApp(
     onConnect: (Int, String, String, (String) -> Unit, (List<ChatOption>) -> Unit) -> Unit,
-    onCode: (String) -> Unit,
-    onPassword: (String) -> Unit,
+    onCode: (String, (String, Boolean) -> Unit) -> Unit,
+    onPassword: (String, (String, Boolean) -> Unit) -> Unit,
+    onLogout: ((String, Boolean) -> Unit) -> Unit,
     onLoadTopics: (ChatOption, (List<TopicOption>) -> Unit, (String) -> Unit) -> Unit,
     onStartCopy: (
         CopyConfig, Boolean, Boolean,
@@ -270,6 +310,8 @@ private fun ArchiveApp(
 
     var status by remember { mutableStateOf("Не подключено") }
     var connected by remember { mutableStateOf(false) }
+    var authFeedback by remember { mutableStateOf("") }
+    var authFeedbackSuccess by remember { mutableStateOf<Boolean?>(null) }
     var chats by remember { mutableStateOf(emptyList<ChatOption>()) }
 
     var sourceChat by remember { mutableStateOf<ChatOption?>(null) }
@@ -294,6 +336,7 @@ private fun ArchiveApp(
     var copyStickers by remember { mutableStateOf(true) }
     var copyOther by remember { mutableStateOf(true) }
     var removeCaptions by remember { mutableStateOf(false) }
+    var preserveMessageOrder by remember { mutableStateOf(true) }
     var disableNotifications by remember { mutableStateOf(true) }
     var dateFrom by remember { mutableStateOf("") }
     var dateTo by remember { mutableStateOf("") }
@@ -337,79 +380,164 @@ private fun ArchiveApp(
             ) {
                 Text("Статус: " + status, style = MaterialTheme.typography.titleMedium)
 
-                ElevatedCard {
-                    Column(
-                        Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("Подключение Telegram", style = MaterialTheme.typography.titleLarge)
-                        Text(
-                            "API ID и API Hash вводятся локально. Не отправляй их, коды входа и файлы сессии другим людям.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        OutlinedTextField(
-                            value = apiId,
-                            onValueChange = { apiId = it.filter(Char::isDigit) },
-                            label = { Text("API ID") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = apiHash,
-                            onValueChange = { apiHash = it },
-                            label = { Text("API Hash") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = phone,
-                            onValueChange = { phone = it },
-                            label = { Text("Номер телефона с кодом страны") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Button(
-                            onClick = {
-                                connected = false
-                                val id = apiId.toIntOrNull()
-                                if (id == null || apiHash.isBlank() || phone.isBlank()) {
-                                    status = "Заполни API ID, API Hash и номер"
-                                } else {
-                                    status = "Подключение…"
-                                    onConnect(id, apiHash, phone, { value ->
-                                        status = value
-                                        connected = value == "Аккаунт подключён"
-                                    }, { value ->
-                                        chats = value
-                                        status = "Загружено чатов: " + value.size
-                                    })
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !running
+                if (connected) {
+                    ElevatedCard {
+                        Column(
+                            Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("Подключить")
+                            Text("Аккаунт Telegram", style = MaterialTheme.typography.titleLarge)
+                            Text("Аккаунт успешно подключён. Поля входа скрыты.", style = MaterialTheme.typography.bodyMedium)
+                            OutlinedButton(
+                                onClick = {
+                                    status = "Выполняется выход из аккаунта…"
+                                    onLogout { message, success ->
+                                        status = message
+                                        authFeedback = message
+                                        authFeedbackSuccess = success
+                                        if (success) {
+                                            connected = false
+                                            chats = emptyList()
+                                            sourceChat = null
+                                            destinationChat = null
+                                            sourceTopics = emptyList()
+                                            destinationTopics = emptyList()
+                                            sourceTopicId = 0
+                                            destinationTopicId = 0
+                                            sourceTopicsLoading = false
+                                            destinationTopicsLoading = false
+                                            phone = ""
+                                            code = ""
+                                            password = ""
+                                            permissionConfirmed = false
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !running
+                            ) {
+                                Text("Выйти из аккаунта")
+                            }
+                            if (authFeedback.isNotBlank()) {
+                                Text(
+                                    authFeedback,
+                                    color = if (authFeedbackSuccess == false) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    }
+                                )
+                            }
                         }
-                        OutlinedTextField(
-                            value = code,
-                            onValueChange = { code = it },
-                            label = { Text("Код из Telegram") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedButton(
-                            onClick = { onCode(code) },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !running
-                        ) { Text("Подтвердить код") }
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = { password = it },
-                            label = { Text("Пароль двухэтапной проверки") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedButton(
-                            onClick = { onPassword(password) },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !running
-                        ) { Text("Подтвердить пароль") }
+                    }
+                } else {
+                    ElevatedCard {
+                        Column(
+                            Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("Подключение Telegram", style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                "API ID и API Hash вводятся локально. Не отправляй их, коды входа и файлы сессии другим людям.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            OutlinedTextField(
+                                value = apiId,
+                                onValueChange = { apiId = it.filter(Char::isDigit) },
+                                label = { Text("API ID") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = apiHash,
+                                onValueChange = { apiHash = it },
+                                label = { Text("API Hash") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = phone,
+                                onValueChange = { phone = it },
+                                label = { Text("Номер телефона с кодом страны") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    connected = false
+                                    authFeedback = ""
+                                    authFeedbackSuccess = null
+                                    val id = apiId.toIntOrNull()
+                                    if (id == null || apiHash.isBlank() || phone.isBlank()) {
+                                        status = "Заполни API ID, API Hash и номер"
+                                    } else {
+                                        status = "Подключение…"
+                                        onConnect(id, apiHash, phone, { value ->
+                                            status = value
+                                            connected = value == "Аккаунт подключён"
+                                            if (connected) {
+                                                authFeedback = "Вход выполнен успешно"
+                                                authFeedbackSuccess = true
+                                                phone = ""
+                                                code = ""
+                                                password = ""
+                                            }
+                                        }, { value ->
+                                            chats = value
+                                            status = "Аккаунт подключён · загружено групп: " + value.size
+                                        })
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !running
+                            ) {
+                                Text("Подключить")
+                            }
+                            OutlinedTextField(
+                                value = code,
+                                onValueChange = { code = it },
+                                label = { Text("Код из Telegram") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    authFeedback = "Проверка кода…"
+                                    authFeedbackSuccess = null
+                                    onCode(code) { message, success ->
+                                        authFeedback = message
+                                        authFeedbackSuccess = success
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !running && code.isNotBlank()
+                            ) { Text("Подтвердить код") }
+                            OutlinedTextField(
+                                value = password,
+                                onValueChange = { password = it },
+                                label = { Text("Пароль двухэтапной проверки") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    authFeedback = "Проверка пароля…"
+                                    authFeedbackSuccess = null
+                                    onPassword(password) { message, success ->
+                                        authFeedback = message
+                                        authFeedbackSuccess = success
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !running && password.isNotBlank()
+                            ) { Text("Подтвердить пароль") }
+                            if (authFeedback.isNotBlank()) {
+                                Text(
+                                    authFeedback,
+                                    color = if (authFeedbackSuccess == false) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -528,6 +656,13 @@ private fun ArchiveApp(
                             valueRange = 0f..60f,
                             steps = 59
                         )
+                        SettingToggle("Сохранять порядок сообщений", preserveMessageOrder) {
+                            preserveMessageOrder = it
+                        }
+                        Text(
+                            "При включённой настройке сообщения отправляются от старых к новым.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
                         SettingToggle("Не уведомлять участников о каждой пачке", disableNotifications) {
                             disableNotifications = it
                         }
@@ -583,6 +718,7 @@ private fun ArchiveApp(
                                         copyStickers = copyStickers,
                                         copyOther = copyOther,
                                         removeCaptions = removeCaptions,
+                                        preserveMessageOrder = preserveMessageOrder,
                                         disableNotifications = disableNotifications,
                                         batchSize = batchSize.roundToInt(),
                                         delaySeconds = delaySeconds.roundToInt()
