@@ -28,10 +28,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         checkpointStore = CopyCheckpointStore(applicationContext)
+        val authPrefs = getSharedPreferences("telegram_auth", MODE_PRIVATE)
+        val savedApiId = authPrefs.getInt("api_id", 0).takeIf { it > 0 }?.toString() ?: ""
+        val savedApiHash = authPrefs.getString("api_hash", "") ?: ""
         System.loadLibrary("tdjni")
 
         setContent {
             ArchiveApp(
+                initialApiId = savedApiId,
+                initialApiHash = savedApiHash,
                 onConnect = { apiId, apiHash, phone, onState, onChats ->
                     lifecycleScope.launch {
                         if (copyJob?.isActive == true) {
@@ -66,6 +71,10 @@ class MainActivity : ComponentActivity() {
                                         onState(label)
 
                                         if (auth is TdApi.AuthorizationStateReady) {
+                                            authPrefs.edit()
+                                                .putInt("api_id", apiId)
+                                                .putString("api_hash", apiHash)
+                                                .apply()
                                             try {
                                                 val chatIds = linkedSetOf<Long>()
                                                 val chatLists = listOf<TdApi.ChatList>(
@@ -115,7 +124,7 @@ class MainActivity : ComponentActivity() {
                             client.awaitInit()
                             val currentAuthState: TdApi.AuthorizationState =
                                 client.send(TdApi.GetAuthorizationState())
-                            if (currentAuthState is TdApi.AuthorizationStateWaitPhoneNumber) {
+                            if (currentAuthState is TdApi.AuthorizationStateWaitPhoneNumber && phone.isNotBlank()) {
                                 client.send(TdApi.SetAuthenticationPhoneNumber(phone, null))
                             }
                         } catch (e: Exception) {
@@ -283,6 +292,8 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ArchiveApp(
+    initialApiId: String,
+    initialApiHash: String,
     onConnect: (Int, String, String, (String) -> Unit, (List<ChatOption>) -> Unit) -> Unit,
     onCode: (String, (String, Boolean) -> Unit) -> Unit,
     onPassword: (String, (String, Boolean) -> Unit) -> Unit,
@@ -302,8 +313,8 @@ private fun ArchiveApp(
     onHasUnconfirmedBatch: () -> Boolean,
     onClearSavedTask: () -> Unit
 ) {
-    var apiId by remember { mutableStateOf("") }
-    var apiHash by remember { mutableStateOf("") }
+    var apiId by remember { mutableStateOf(initialApiId) }
+    var apiHash by remember { mutableStateOf(initialApiHash) }
     var phone by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -350,6 +361,24 @@ private fun ArchiveApp(
     var showResumeDialog by remember { mutableStateOf(false) }
     var savedConfig by remember { mutableStateOf(onLoadSavedTask()) }
     var savedTaskActive by remember { mutableStateOf(onHasActiveTask()) }
+
+    LaunchedEffect(initialApiId, initialApiHash) {
+        val id = initialApiId.toIntOrNull()
+        if (id != null && initialApiHash.isNotBlank()) {
+            status = "Восстановление сессии Telegram…"
+            onConnect(id, initialApiHash, "", { value ->
+                status = value
+                connected = value == "Аккаунт подключён"
+                if (connected) {
+                    authFeedback = "Сессия Telegram восстановлена"
+                    authFeedbackSuccess = true
+                }
+            }, { value ->
+                chats = value
+                status = "Аккаунт подключён · загружено групп: " + value.size
+            })
+        }
+    }
 
     val sourceLabel = when {
         sourceChat == null -> "Выбрать исходную группу"
