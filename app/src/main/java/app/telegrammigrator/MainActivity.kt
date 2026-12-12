@@ -113,12 +113,8 @@ class MainActivity : ComponentActivity() {
                             }
 
                             client.awaitInit()
-                            var currentAuthState: TdApi.AuthorizationState =
+                            val currentAuthState: TdApi.AuthorizationState =
                                 client.send(TdApi.GetAuthorizationState())
-                            if (currentAuthState is TdApi.AuthorizationStateWaitEncryptionKey) {
-                                client.send(TdApi.CheckDatabaseEncryptionKey(ByteArray(0)))
-                                currentAuthState = client.send(TdApi.GetAuthorizationState())
-                            }
                             if (currentAuthState is TdApi.AuthorizationStateWaitPhoneNumber) {
                                 client.send(TdApi.SetAuthenticationPhoneNumber(phone, null))
                             }
