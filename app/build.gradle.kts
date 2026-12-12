@@ -7,15 +7,13 @@ plugins {
 android {
     namespace = "app.telegrammigrator"
     compileSdk = 35
-
     defaultConfig {
         applicationId = "app.telegrammigrator"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
-
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -31,5 +29,8 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("io.github.tdlib-android:core:0.1.4")
+    implementation("io.github.tdlib-android:ktx:0.1.4")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
