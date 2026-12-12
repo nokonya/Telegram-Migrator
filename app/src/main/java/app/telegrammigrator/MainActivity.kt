@@ -105,13 +105,15 @@ class MainActivity : ComponentActivity() {
                                 this.query = ""
                                 this.offsetDate = 0
                                 this.offsetMessageId = 0L
-                                this.offsetMessageThreadId = 0L
+                                this.offsetForumTopicId = 0
                                 this.limit = 100
                             }
                             val result: TdApi.ForumTopics? = tdClient?.send(request)
-                            onTopics(result?.topics?.map { topic ->
-                                topic.info.messageThreadId to topic.info.name
-                            } ?: emptyList())
+                            val topicRows: List<Pair<Long, String>> =
+                                result?.topics?.map { topic: TdApi.ForumTopic ->
+                                    topic.info.forumTopicId.toLong() to topic.info.name
+                                } ?: emptyList()
+                            onTopics(topicRows)
                         } catch (e: Exception) {
                             onError(e.message ?: "Не удалось загрузить темы")
                         }
