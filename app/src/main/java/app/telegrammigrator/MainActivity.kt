@@ -99,7 +99,9 @@ class MainActivity : ComponentActivity() {
                                                                 loaded.add(ChatOption(chat.id, chat.title, false))
                                                             }
                                                             is TdApi.ChatTypeSupergroup -> {
-                                                                if (!chatType.isChannel) {
+                                                                if (chatType.isChannel) {
+                                                                    loaded.add(ChatOption(chat.id, chat.title, false, true))
+                                                                } else {
                                                                     val supergroup: TdApi.Supergroup = client.send(
                                                                         TdApi.GetSupergroup(chatType.supergroupId)
                                                                     )
@@ -381,15 +383,17 @@ private fun ArchiveApp(
     }
 
     val sourceLabel = when {
-        sourceChat == null -> "Выбрать исходную группу"
+        sourceChat == null -> "Выбрать исходный чат"
         sourceChat?.isForum == true && sourceTopicId == 0 -> "Все темы супергруппы"
         sourceChat?.isForum == true -> sourceTopics.firstOrNull { it.id == sourceTopicId }?.title ?: "Выбрать тему"
+        sourceChat?.isChannel == true -> "Все публикации канала"
         else -> "Вся группа"
     }
     val destinationLabel = when {
-        destinationChat == null -> "Выбрать группу назначения"
+        destinationChat == null -> "Выбрать чат назначения"
         destinationChat?.isForum == true -> destinationTopics.firstOrNull { it.id == destinationTopicId }?.title
             ?: "Выбрать тему назначения"
+        destinationChat?.isChannel == true -> "Публикации канала"
         else -> "Вся группа"
     }
 
@@ -581,7 +585,7 @@ private fun ArchiveApp(
                             modifier = Modifier.fillMaxWidth(),
                             enabled = chats.isNotEmpty() && !running
                         ) {
-                            Text(sourceChat?.title ?: "Выбрать исходную группу")
+                            Text(sourceChat?.displayTitle ?: "Выбрать исходный чат")
                         }
                         if (sourceChat != null) {
                             OutlinedButton(
@@ -596,6 +600,8 @@ private fun ArchiveApp(
                                     "Выбор «Все темы» включает сообщения из всех загруженных разделов супергруппы.",
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                            } else if (sourceChat?.isChannel == true) {
+                                Text("Будут скопированы публикации выбранного канала, доступные этому аккаунту.", style = MaterialTheme.typography.bodySmall)
                             } else {
                                 Text("Будет скопирована история выбранной группы.", style = MaterialTheme.typography.bodySmall)
                             }
@@ -614,7 +620,7 @@ private fun ArchiveApp(
                             modifier = Modifier.fillMaxWidth(),
                             enabled = chats.isNotEmpty() && !running
                         ) {
-                            Text(destinationChat?.title ?: "Выбрать группу назначения")
+                            Text(destinationChat?.displayTitle ?: "Выбрать чат назначения")
                         }
                         if (destinationChat != null && destinationChat?.isForum == true) {
                             OutlinedButton(
@@ -628,6 +634,8 @@ private fun ArchiveApp(
                                 "Все выбранные сообщения будут помещены в одну указанную тему назначения.",
                                 style = MaterialTheme.typography.bodySmall
                             )
+                        } else if (destinationChat != null && destinationChat?.isChannel == true) {
+                            Text("Публикации будут добавляться в канал. Для этого аккаунту нужны права администратора на публикацию.", style = MaterialTheme.typography.bodySmall)
                         } else if (destinationChat != null) {
                             Text("Сообщения будут копироваться в основную историю группы.", style = MaterialTheme.typography.bodySmall)
                         }
@@ -850,7 +858,7 @@ private fun ArchiveApp(
         if (showSourceChats) {
             ChoiceDialog(
                 title = "Исходная группа",
-                options = chats.map { it.id to it.title },
+                options = chats.map { it.id to it.displayTitle },
                 onChoose = { id ->
                     showSourceChats = false
                     val selected = chats.firstOrNull { it.id == id }
@@ -881,7 +889,7 @@ private fun ArchiveApp(
         if (showDestinationChats) {
             ChoiceDialog(
                 title = "Группа назначения",
-                options = chats.map { it.id to it.title },
+                options = chats.map { it.id to it.displayTitle },
                 onChoose = { id ->
                     showDestinationChats = false
                     val selected = chats.firstOrNull { it.id == id }
