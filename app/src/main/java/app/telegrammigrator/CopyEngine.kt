@@ -289,6 +289,7 @@ internal class CopyEngine(
                 request = request,
                 control = control,
                 scanned = candidates.size,
+                eligible = candidates.size,
                 copied = copiedBefore + copiedNow,
                 skipped = skippedBefore + skippedNow,
                 onProgress = onProgress
@@ -343,27 +344,32 @@ internal class CopyEngine(
             var cursor = 0L
             while (true) {
                 control.checkpoint()
-                val page: TdApi.Messages = if (topicId > 0) {
-                    client.send(
-                        TdApi.GetForumTopicHistory().apply {
-                            chatId = config.sourceChatId
-                            forumTopicId = topicId
-                            fromMessageId = cursor
-                            offset = 0
-                            limit = 100
-                        }
-                    )
+                val historyRequest: TdApi.Function<TdApi.Messages> = if (topicId > 0) {
+                    TdApi.GetForumTopicHistory().apply {
+                        chatId = config.sourceChatId
+                        forumTopicId = topicId
+                        fromMessageId = cursor
+                        offset = 0
+                        limit = 100
+                    }
                 } else {
-                    client.send(
-                        TdApi.GetChatHistory().apply {
-                            chatId = config.sourceChatId
-                            fromMessageId = cursor
-                            offset = 0
-                            limit = 100
-                            onlyLocal = false
-                        }
-                    )
+                    TdApi.GetChatHistory().apply {
+                        chatId = config.sourceChatId
+                        fromMessageId = cursor
+                        offset = 0
+                        limit = 100
+                        onlyLocal = false
+                    }
                 }
+                val page: TdApi.Messages = sendRespectingFloodWait(
+                    request = historyRequest,
+                    control = control,
+                    scanned = scanned,
+                    eligible = found.size,
+                    copied = checkpoint.copiedCount(),
+                    skipped = checkpoint.skippedCount(),
+                    onProgress = onProgress
+                )
 
                 val messages = page.messages
                 if (messages.isEmpty()) break
@@ -395,14 +401,15 @@ internal class CopyEngine(
         return found
     }
 
-    private suspend fun sendRespectingFloodWait(
-        request: TdApi.ForwardMessages,
+    private suspend fun <T : TdApi.Object> sendRespectingFloodWait(
+        request: TdApi.Function<T>,
         control: CopyControl,
         scanned: Int,
+        eligible: Int,
         copied: Int,
         skipped: Int,
         onProgress: suspend (CopyProgress) -> Unit
-    ): TdApi.Messages {
+    ): T {
         while (true) {
             control.checkpoint()
             try {
@@ -416,7 +423,7 @@ internal class CopyEngine(
                     val remaining = ((until - System.currentTimeMillis()).coerceAtLeast(0L) + 999L) / 1_000L
                     onProgress(
                         CopyProgress(
-                            "Ожидание Telegram", scanned, scanned, copied, skipped,
+                            "Ожидание Telegram", scanned, eligible, copied, skipped,
                             "Telegram ограничил частоту запросов. Пауза: " + remaining + " сек."
                         )
                     )
