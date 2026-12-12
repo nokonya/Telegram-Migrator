@@ -53,11 +53,17 @@ class MainActivity : ComponentActivity() {
                                         onState(label)
                                         if (auth is TdApi.AuthorizationStateReady) {
                                             try {
-                                                val result = client.send(TdApi.GetChats(TdApi.ChatListMain(), 100))
-                                                val loaded = result.chatIds.mapNotNull { id ->
-                                                    runCatching { client.send(TdApi.GetChat(id)) }.getOrNull()
+                                                val result: TdApi.Chats = client.send(TdApi.GetChats(TdApi.ChatListMain(), 100))
+                                                val loaded = mutableListOf<TdApi.Chat>()
+                                                for (chatId in result.chatIds) {
+                                                    try {
+                                                        val chat: TdApi.Chat = client.send(TdApi.GetChat(chatId))
+                                                        loaded.add(chat)
+                                                    } catch (_: Exception) {
+                                                        // A single unavailable chat must not abort the list.
+                                                    }
                                                 }
-                                                onChats(loaded.map { it.id to it.title })
+                                                onChats(loaded.map { chat -> chat.id to chat.title })
                                             } catch (e: Exception) {
                                                 onState("Ошибка загрузки чатов: ${e.message}")
                                             }
@@ -94,8 +100,18 @@ class MainActivity : ComponentActivity() {
                 onLoadTopics = { chatId, onTopics, onError ->
                     lifecycleScope.launch {
                         try {
-                            val result = tdClient?.send(TdApi.GetForumTopics(chatId, "", 0, 0, 0, 100))
-                            onTopics(result?.topics?.map { it.info.messageThreadId to it.info.name } ?: emptyList())
+                            val request = TdApi.GetForumTopics().apply {
+                                this.chatId = chatId
+                                this.query = ""
+                                this.offsetDate = 0
+                                this.offsetMessageId = 0L
+                                this.offsetMessageThreadId = 0L
+                                this.limit = 100
+                            }
+                            val result: TdApi.ForumTopics? = tdClient?.send(request)
+                            onTopics(result?.topics?.map { topic ->
+                                topic.info.messageThreadId to topic.info.name
+                            } ?: emptyList())
                         } catch (e: Exception) {
                             onError(e.message ?: "Не удалось загрузить темы")
                         }
