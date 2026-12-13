@@ -43,7 +43,20 @@ jobs:
           yes | "$SDKMANAGER" --sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}" --licenses || true
           "$SDKMANAGER" --sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}" "platforms;android-35" "build-tools;35.0.0"
 
+      - name: Prepare persistent signing key
+        if: ${{ secrets.MIGRATOR_KEYSTORE_BASE64 != '' }}
+        env:
+          MIGRATOR_KEYSTORE_BASE64: ${{ secrets.MIGRATOR_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          echo "$MIGRATOR_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/telegram-migrator.jks"
+          echo "MIGRATOR_KEYSTORE_PATH=$RUNNER_TEMP/telegram-migrator.jks" >> "$GITHUB_ENV"
+
       - name: Build debug APK
+        env:
+          MIGRATOR_KEYSTORE_PASSWORD: ${{ secrets.MIGRATOR_KEYSTORE_PASSWORD }}
+          MIGRATOR_KEY_ALIAS: ${{ secrets.MIGRATOR_KEY_ALIAS }}
+          MIGRATOR_KEY_PASSWORD: ${{ secrets.MIGRATOR_KEY_PASSWORD }}
         run: gradle --no-daemon assembleDebug
 
       - name: Upload APK
