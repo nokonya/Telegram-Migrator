@@ -125,7 +125,54 @@ internal data class CopyProgress(
     val status: String
 )
 
-internal data class CopySummary(val eligible: Int, val copied: Int, val skipped: Int)
+internal data class CopySummary(
+    val eligible: Int,
+    val copied: Int,
+    val skipped: Int,
+    val scanned: Int = 0,
+    val groupCount: Int = 0,
+    val batchCount: Int = 0,
+    val startedAtMillis: Long = 0L,
+    val finishedAtMillis: Long = 0L,
+    val sourceTitle: String = "",
+    val destinationTitle: String = "",
+    val result: String = "Завершено"
+) {
+    fun toJson(): String = JSONObject()
+        .put("eligible", eligible)
+        .put("copied", copied)
+        .put("skipped", skipped)
+        .put("scanned", scanned)
+        .put("groupCount", groupCount)
+        .put("batchCount", batchCount)
+        .put("startedAtMillis", startedAtMillis)
+        .put("finishedAtMillis", finishedAtMillis)
+        .put("sourceTitle", sourceTitle)
+        .put("destinationTitle", destinationTitle)
+        .put("result", result)
+        .toString()
+
+    companion object {
+        fun fromJson(value: String): CopySummary? = try {
+            val json = JSONObject(value)
+            CopySummary(
+                eligible = json.optInt("eligible"),
+                copied = json.optInt("copied"),
+                skipped = json.optInt("skipped"),
+                scanned = json.optInt("scanned"),
+                groupCount = json.optInt("groupCount"),
+                batchCount = json.optInt("batchCount"),
+                startedAtMillis = json.optLong("startedAtMillis"),
+                finishedAtMillis = json.optLong("finishedAtMillis"),
+                sourceTitle = json.optString("sourceTitle"),
+                destinationTitle = json.optString("destinationTitle"),
+                result = json.optString("result", "Неизвестно")
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
 
 internal class CopyControl {
     @Volatile private var paused = false
@@ -166,6 +213,16 @@ internal class CopyControl {
 
 internal class CopyCheckpointStore(context: Context) {
     private val prefs = context.getSharedPreferences("telegram_copy_checkpoint", Context.MODE_PRIVATE)
+    private val reportPrefs = context.getSharedPreferences("telegram_copy_report", Context.MODE_PRIVATE)
+
+    fun loadLastReport(): CopySummary? =
+        reportPrefs.getString("last_report", null)?.let(CopySummary::fromJson)
+
+    fun saveLastReport(report: CopySummary) {
+        check(reportPrefs.edit().putString("last_report", report.toJson()).commit()) {
+            "Не удалось сохранить итоговый отчёт"
+        }
+    }
 
     fun loadConfig(): CopyConfig? = prefs.getString("config", null)?.let(CopyConfig::fromJson)
     fun hasActiveJob(): Boolean = loadConfig() != null && !prefs.getBoolean("complete", false)
@@ -239,6 +296,11 @@ internal class CopyEngine(
     private val client: TdClient,
     private val checkpoint: CopyCheckpointStore
 ) {
+    private companion object {
+        // Logical reporting groups. Each Telegram request still respects the API limit of 100.
+        const val LOGICAL_GROUP_SIZE = 500
+    }
+
     private data class MessageRef(val id: Long, val albumId: Long)
 
     suspend fun run(
@@ -248,97 +310,174 @@ internal class CopyEngine(
         control: CopyControl,
         onProgress: suspend (CopyProgress) -> Unit
     ): CopySummary {
-        validateConfig(config)
-
-        if (resetProgress) {
-            checkpoint.startNew(config)
-        } else {
-            require(checkpoint.loadConfig()?.toJson() == config.toJson()) {
-                "Сохранённая задача не совпадает с настройками. Начни новую задачу."
-            }
-            if (checkpoint.hasUnconfirmedBatch()) {
-                require(allowRetryOfUnconfirmedBatch) {
-                    "Предыдущая пачка могла отправиться до закрытия приложения. Проверь назначение и отдельно подтверди повтор."
-                }
-                checkpoint.clearUnconfirmedBatch()
-            }
-        }
-
-        val candidates = scanHistory(config, checkpoint.lastCopiedMessageId(), control, onProgress)
-        val copiedBefore = checkpoint.copiedCount()
-        val skippedBefore = checkpoint.skippedCount()
-
-        if (candidates.isEmpty()) {
-            checkpoint.markComplete()
-            val summary = CopySummary(0, copiedBefore, skippedBefore)
-            onProgress(CopyProgress("Готово", 0, 0, summary.copied, summary.skipped, "Новых подходящих сообщений нет"))
-            return summary
-        }
-
-        var index = 0
+        val startedAt = System.currentTimeMillis()
+        var scannedNow = 0
+        var eligibleNow = 0
         var copiedNow = 0
         var skippedNow = 0
-        while (index < candidates.size) {
-            control.checkpoint()
-            val end = chooseBatchEnd(candidates, index, config.batchSize)
-            val batch = candidates.subList(index, end)
-            val ids = batch.map { it.id }
-            val firstId = ids.first()
-            val lastId = ids.last()
-            checkpoint.markBatchStarted(firstId, lastId)
+        var batchCount = 0
+        var groupsCount = 0
+        var copiedBefore = checkpoint.copiedCount()
+        var skippedBefore = checkpoint.skippedCount()
 
-            val request = TdApi.ForwardMessages().apply {
-                chatId = config.destinationChatId
-                topicId = if (config.destinationTopicId > 0) {
-                    TdApi.MessageTopicForum(config.destinationTopicId)
-                } else {
-                    null
+        fun makeSummary(result: String): CopySummary = CopySummary(
+            eligible = eligibleNow,
+            copied = copiedBefore + copiedNow,
+            skipped = skippedBefore + skippedNow,
+            scanned = scannedNow,
+            groupCount = groupsCount,
+            batchCount = batchCount,
+            startedAtMillis = startedAt,
+            finishedAtMillis = System.currentTimeMillis(),
+            sourceTitle = config.sourceChatTitle,
+            destinationTitle = config.destinationChatTitle,
+            result = result
+        )
+
+        try {
+            validateConfig(config)
+
+            if (resetProgress) {
+                checkpoint.startNew(config)
+            } else {
+                require(checkpoint.loadConfig()?.toJson() == config.toJson()) {
+                    "Сохранённая задача не совпадает с настройками. Начни новую задачу."
                 }
-                fromChatId = config.sourceChatId
-                messageIds = ids.toLongArray()
-                options = TdApi.MessageSendOptions().apply {
-                    disableNotification = config.disableNotifications
+                if (checkpoint.hasUnconfirmedBatch()) {
+                    require(allowRetryOfUnconfirmedBatch) {
+                        "Предыдущая пачка могла отправиться до закрытия приложения. Проверь назначение и отдельно подтверди повтор."
+                    }
+                    checkpoint.clearUnconfirmedBatch()
                 }
-                sendCopy = true
-                removeCaption = config.removeCaptions
             }
 
-            val result = sendRespectingFloodWait(
-                request = request,
-                control = control,
-                scanned = candidates.size,
-                eligible = candidates.size,
-                copied = copiedBefore + copiedNow,
-                skipped = skippedBefore + skippedNow,
-                onProgress = onProgress
-            )
-            // TDLib keeps null placeholders for source messages that Telegram refused to copy.
-            // Count only non-null results; the array length is not the number actually sent.
-            val accepted = result.messages.count { it != null }.coerceAtMost(ids.size)
-            val rejected = (ids.size - accepted).coerceAtLeast(0)
-            checkpoint.markBatchCompleted(lastId, accepted, rejected)
-            copiedNow += accepted
-            skippedNow += rejected
-            index = end
+            copiedBefore = checkpoint.copiedCount()
+            skippedBefore = checkpoint.skippedCount()
 
+            val candidates = scanHistory(
+                config,
+                checkpoint.lastCopiedMessageId(),
+                control
+            ) { value ->
+                scannedNow = value.scanned
+                eligibleNow = value.eligible
+                onProgress(value)
+            }
+
+            eligibleNow = candidates.size
+            if (candidates.isEmpty()) {
+                checkpoint.markComplete()
+                val summary = makeSummary("Завершено")
+                checkpoint.saveLastReport(summary)
+                onProgress(
+                    CopyProgress(
+                        "Готово", scannedNow, eligibleNow,
+                        summary.copied, summary.skipped,
+                        "Новых подходящих сообщений нет"
+                    )
+                )
+                return summary
+            }
+
+            groupsCount = (candidates.size + LOGICAL_GROUP_SIZE - 1) / LOGICAL_GROUP_SIZE
+            var index = 0
+            var copiedNowLocal: Int
+            while (index < candidates.size) {
+                control.checkpoint()
+
+                val groupIndex = index / LOGICAL_GROUP_SIZE
+                val groupStart = groupIndex * LOGICAL_GROUP_SIZE
+                val groupEnd = minOf(groupStart + LOGICAL_GROUP_SIZE, candidates.size)
+                val groupItems = candidates.subList(groupStart, groupEnd)
+                val batchEndInGroup = chooseBatchEnd(
+                    groupItems,
+                    index - groupStart,
+                    minOf(config.batchSize, groupEnd - index)
+                )
+                val end = groupStart + batchEndInGroup
+                val batch = candidates.subList(index, end)
+                val ids = batch.map { it.id }
+                val firstId = ids.first()
+                val lastId = ids.last()
+                checkpoint.markBatchStarted(firstId, lastId)
+                batchCount++
+
+                val request = TdApi.ForwardMessages().apply {
+                    chatId = config.destinationChatId
+                    topicId = if (config.destinationTopicId > 0) {
+                        TdApi.MessageTopicForum(config.destinationTopicId)
+                    } else {
+                        null
+                    }
+                    fromChatId = config.sourceChatId
+                    messageIds = ids.toLongArray()
+                    options = TdApi.MessageSendOptions().apply {
+                        disableNotification = config.disableNotifications
+                    }
+                    sendCopy = true
+                    removeCaption = config.removeCaptions
+                }
+
+                val result = sendRespectingFloodWait(
+                    request = request,
+                    control = control,
+                    scanned = scannedNow,
+                    eligible = candidates.size,
+                    copied = copiedBefore + copiedNow,
+                    skipped = skippedBefore + skippedNow,
+                    onProgress = onProgress
+                )
+
+                // TDLib returns null placeholders for messages Telegram refused to copy.
+                val accepted = result.messages.count { it != null }.coerceAtMost(ids.size)
+                val rejected = (ids.size - accepted).coerceAtLeast(0)
+                checkpoint.markBatchCompleted(lastId, accepted, rejected)
+                copiedNow += accepted
+                skippedNow += rejected
+                index = end
+
+                val processedInGroup = index - groupStart
+                onProgress(
+                    CopyProgress(
+                        "Копирование",
+                        scannedNow,
+                        candidates.size,
+                        copiedBefore + copiedNow,
+                        skippedBefore + skippedNow,
+                        "Группа ${groupIndex + 1}/${groupsCount}: обработано ${processedInGroup} из ${groupEnd - groupStart}; всего ${index} из ${candidates.size}"
+                    )
+                )
+
+                if (index < candidates.size && config.delaySeconds > 0) {
+                    delay(config.delaySeconds * 1_000L)
+                }
+            }
+
+            checkpoint.markComplete()
+            val summary = makeSummary("Завершено")
+            checkpoint.saveLastReport(summary)
             onProgress(
                 CopyProgress(
-                    "Копирование", candidates.size, candidates.size,
-                    copiedBefore + copiedNow, skippedBefore + skippedNow,
-                    "Обработано " + index + " из " + candidates.size + " сообщений"
+                    "Готово",
+                    scannedNow,
+                    candidates.size,
+                    summary.copied,
+                    summary.skipped,
+                    "Задача завершена"
                 )
             )
-            if (index < candidates.size && config.delaySeconds > 0) {
-                delay(config.delaySeconds * 1_000L)
+            return summary
+        } catch (cancelled: CancellationException) {
+            runCatching { checkpoint.saveLastReport(makeSummary("Остановлено: задача прервана")) }
+            throw cancelled
+        } catch (error: Exception) {
+            runCatching {
+                checkpoint.saveLastReport(
+                    makeSummary("Ошибка: ${error.message ?: error.javaClass.simpleName}")
+                )
             }
+            throw error
         }
-
-        checkpoint.markComplete()
-        val summary = CopySummary(candidates.size, copiedBefore + copiedNow, skippedBefore + skippedNow)
-        onProgress(
-            CopyProgress("Готово", candidates.size, candidates.size, summary.copied, summary.skipped, "Задача завершена")
-        )
-        return summary
     }
 
     private suspend fun scanHistory(
