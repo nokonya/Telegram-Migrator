@@ -415,7 +415,9 @@ internal class CopyEngine(
                     )
                 )
 
-                if (minId <= 0L || (cursor != 0L && minId >= cursor) || messages.size < 100) break
+                // TDLib may return fewer than 100 messages even when older history exists.
+                // Continue until the history is empty or the cursor stops moving.
+                if (minId <= 0L || (cursor != 0L && minId >= cursor)) break
                 cursor = minId
             }
         }
