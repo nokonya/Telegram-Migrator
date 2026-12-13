@@ -457,7 +457,7 @@ private fun ArchiveApp(
                     authFeedback = "Сессия Telegram восстановлена"
                     authFeedbackSuccess = true
                 }
-            }, {
+            }, { value ->
                 chats = value
                 status = "Аккаунт подключён · загружено групп: " + value.size
             })
