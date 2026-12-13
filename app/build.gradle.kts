@@ -11,8 +11,8 @@ android {
         applicationId = "app.telegrammigrator.standalone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.4.1-dev"
+        versionCode = 7
+        versionName = "0.4.2"
     }
     buildFeatures { compose = true }
     compileOptions {
@@ -35,17 +35,17 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
 
-// When the repository has a persistent signing key configured in Actions secrets,
-// use it for debug APKs too. This keeps the Android package signature stable
-// between CI builds, so Android can install updates without clearing app data.
+// A stable signing key is required so every CI build can be installed as an
+// update without uninstalling the app or losing its local TDLib session.
 val persistentKeystorePath = System.getenv("MIGRATOR_KEYSTORE_PATH")
-if (!persistentKeystorePath.isNullOrBlank()) {
-    android.signingConfigs.create("persistent") {
-        storeFile = file(persistentKeystorePath)
-        storePassword = System.getenv("MIGRATOR_KEYSTORE_PASSWORD")
-        keyAlias = System.getenv("MIGRATOR_KEY_ALIAS")
-        keyPassword = System.getenv("MIGRATOR_KEY_PASSWORD")
-    }
-    android.buildTypes.getByName("debug").signingConfig =
-        android.signingConfigs.getByName("persistent")
+require(!persistentKeystorePath.isNullOrBlank()) {
+    "MIGRATOR_KEYSTORE_PATH is missing; configure the persistent signing secrets in GitHub Actions."
 }
+android.signingConfigs.create("persistent") {
+    storeFile = file(persistentKeystorePath)
+    storePassword = System.getenv("MIGRATOR_KEYSTORE_PASSWORD")
+    keyAlias = System.getenv("MIGRATOR_KEY_ALIAS")
+    keyPassword = System.getenv("MIGRATOR_KEY_PASSWORD")
+}
+android.buildTypes.getByName("debug").signingConfig =
+    android.signingConfigs.getByName("persistent")
