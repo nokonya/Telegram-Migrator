@@ -278,6 +278,7 @@ class MainActivity : ComponentActivity() {
                 onLoadSavedTask = { checkpointStore.loadConfig() },
                 onHasActiveTask = { checkpointStore.hasActiveJob() },
                 onHasUnconfirmedBatch = { checkpointStore.hasUnconfirmedBatch() },
+                onLoadLastReport = { checkpointStore.loadLastReport() },
                 onClearSavedTask = { checkpointStore.clear() }
             )
         }
@@ -315,6 +316,7 @@ private fun ArchiveApp(
     onLoadSavedTask: () -> CopyConfig?,
     onHasActiveTask: () -> Boolean,
     onHasUnconfirmedBatch: () -> Boolean,
+    onLoadLastReport: () -> CopySummary?,
     onClearSavedTask: () -> Unit
 ) {
     var apiId by remember { mutableStateOf(initialApiId) }
@@ -365,6 +367,7 @@ private fun ArchiveApp(
     var showResumeDialog by remember { mutableStateOf(false) }
     var savedConfig by remember { mutableStateOf(onLoadSavedTask()) }
     var savedTaskActive by remember { mutableStateOf(onHasActiveTask()) }
+    var lastReport by remember { mutableStateOf(onLoadLastReport()) }
 
     LaunchedEffect(initialApiId, initialApiHash) {
         val id = initialApiId.toIntOrNull()
@@ -774,10 +777,12 @@ private fun ArchiveApp(
                                         { summary ->
                                             running = false
                                             savedTaskActive = false
-                                            status = "Готово. Скопировано: " + summary.copied + ", пропущено: " + summary.skipped
+                                            status = "Готово. Скопировано: " + summary.copied
+                                         lastReport = onLoadLastReport() + ", пропущено: " + summary.skipped
                                         },
                                         { error ->
                                             running = false
+                                         lastReport = onLoadLastReport()
                                             status = error
                                             savedConfig = onLoadSavedTask()
                                             savedTaskActive = onHasActiveTask()
@@ -822,6 +827,39 @@ private fun ArchiveApp(
                                         status = "Остановка после текущего запроса…"
                                     }
                                 ) { Text("Остановить") }
+                            }
+                        }
+
+                        if (!running && lastReport != null) {
+                            val report = lastReport!!
+                            val durationSeconds = ((report.finishedAtMillis - report.startedAtMillis).coerceAtLeast(0L) / 1000L)
+                            ElevatedCard {
+                                Column(
+                                    Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text("Отчёт о последнем копировании", style = MaterialTheme.typography.titleMedium)
+                                    Text("Результат: " + report.result)
+                                    if (report.sourceTitle.isNotBlank() || report.destinationTitle.isNotBlank()) {
+                                        Text((report.sourceTitle.ifBlank { "Источник" }) + " → " +
+                                            report.destinationTitle.ifBlank { "Назначение" })
+                                    }
+                                    Text("Просмотрено сообщений: " + report.scanned)
+                                    Text("Найдено подходящих: " + report.eligible)
+                                    Text("Успешно скопировано: " + report.copied)
+                                    Text("Не скопировано: " + report.skipped)
+                                    Text("Логических групп по 500: " + report.groupCount)
+                                    Text("Запросов отправки: " + report.batchCount)
+                                    Text(
+                                        "Время выполнения: " +
+                                            (durationSeconds / 60L) + " мин " +
+                                            (durationSeconds % 60L) + " сек."
+                                    )
+                                    Text(
+                                        "Каждая группа отправляется несколькими запросами Telegram по 100 сообщений максимум.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
                             }
                         }
 
@@ -975,9 +1013,11 @@ private fun ArchiveApp(
                                         running = false
                                         savedTaskActive = false
                                         status = "Готово. Скопировано: " + summary.copied
+                                         lastReport = onLoadLastReport()
                                     },
                                     { error ->
                                         running = false
+                                         lastReport = onLoadLastReport()
                                         status = error
                                         savedConfig = onLoadSavedTask()
                                         savedTaskActive = onHasActiveTask()
