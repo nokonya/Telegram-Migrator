@@ -34,3 +34,18 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
+
+// When the repository has a persistent signing key configured in Actions secrets,
+// use it for debug APKs too. This keeps the Android package signature stable
+// between CI builds, so Android can install updates without clearing app data.
+val persistentKeystorePath = System.getenv("MIGRATOR_KEYSTORE_PATH")
+if (!persistentKeystorePath.isNullOrBlank()) {
+    android.signingConfigs.create("persistent") {
+        storeFile = file(persistentKeystorePath)
+        storePassword = System.getenv("MIGRATOR_KEYSTORE_PASSWORD")
+        keyAlias = System.getenv("MIGRATOR_KEY_ALIAS")
+        keyPassword = System.getenv("MIGRATOR_KEY_PASSWORD")
+    }
+    android.buildTypes.getByName("debug").signingConfig =
+        android.signingConfigs.getByName("persistent")
+}
