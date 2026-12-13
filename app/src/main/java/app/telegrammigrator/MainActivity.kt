@@ -1,9 +1,12 @@
 package app.telegrammigrator
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -20,10 +23,16 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
-    private var tdClient: TdClient? = null
+    private var tdClient: TdClient?
+        get() = AppRuntime.client
+        set(value) { AppRuntime.client = value }
     private lateinit var checkpointStore: CopyCheckpointStore
-    private var copyControl: CopyControl? = null
-    private var copyJob: Job? = null
+    private var copyControl: CopyControl?
+        get() = AppRuntime.control
+        set(value) { AppRuntime.control = value }
+    private var copyJob: Job?
+        get() = AppRuntime.job
+        set(value) { AppRuntime.job = value }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,18 +41,33 @@ class MainActivity : ComponentActivity() {
         val savedApiId = authPrefs.getInt("api_id", 0).takeIf { it > 0 }?.toString() ?: ""
         val savedApiHash = authPrefs.getString("api_hash", "") ?: ""
         System.loadLibrary("tdjni")
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+                .launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
 
         setContent {
             ArchiveApp(
                 initialApiId = savedApiId,
                 initialApiHash = savedApiHash,
                 onConnect = { apiId, apiHash, phone, onState, onChats ->
-                    lifecycleScope.launch {
+                    AppRuntime.stateSink = onState
+                    AppRuntime.chatsSink = onChats
+                    AppRuntime.scope.launch {
+                        if (AppRuntime.client != null && AppRuntime.ready && AppRuntime.apiId == apiId) {
+                            onState("Аккаунт подключён")
+                            onChats(AppRuntime.chats)
+                            return@launch
+                        }
                         if (copyJob?.isActive == true) {
                             onState("Сначала останови текущее копирование")
                             return@launch
                         }
                         try {
+                            AppRuntime.ready = false
+                            AppRuntime.apiId = apiId
                             tdClient?.close()
                             val client = TdClient(
                                 filesDir = filesDir.absolutePath + "/tdlib",
@@ -55,6 +79,7 @@ class MainActivity : ComponentActivity() {
 
                             launch {
                                 client.updates.collect { update ->
+                                    SendTracker.onUpdate(update)
                                     if (update is TdApi.UpdateAuthorizationState) {
                                         val auth = update.authorizationState
                                         val label = when (auth) {
@@ -68,7 +93,8 @@ class MainActivity : ComponentActivity() {
                                             is TdApi.AuthorizationStateClosed -> "Соединение закрыто"
                                             else -> "Обновление авторизации"
                                         }
-                                        onState(label)
+                                        AppRuntime.stateSink?.invoke(label)
+                                        if (auth !is TdApi.AuthorizationStateReady) AppRuntime.ready = false
 
                                         if (auth is TdApi.AuthorizationStateReady) {
                                             authPrefs.edit()
@@ -114,9 +140,12 @@ class MainActivity : ComponentActivity() {
                                                         // An inaccessible or non-group chat is ignored.
                                                     }
                                                 }
-                                                onChats(loaded.sortedBy { it.title.lowercase() })
+                                                val sorted = loaded.sortedBy { it.title.lowercase() }
+                                                AppRuntime.chats = sorted
+                                                AppRuntime.ready = true
+                                                AppRuntime.chatsSink?.invoke(sorted)
                                             } catch (e: Exception) {
-                                                onState("Ошибка загрузки чатов: " + (e.message ?: "неизвестная ошибка"))
+                                                AppRuntime.stateSink?.invoke("Ошибка загрузки чатов: " + (e.message ?: "неизвестная ошибка"))
                                             }
                                         }
                                     }
@@ -135,7 +164,7 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onCode = { code, onResult ->
-                    lifecycleScope.launch {
+                    AppRuntime.scope.launch {
                         if (copyJob?.isActive == true) {
                             onResult("Сначала останови текущее копирование", false)
                             return@launch
@@ -154,7 +183,7 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onPassword = { password, onResult ->
-                    lifecycleScope.launch {
+                    AppRuntime.scope.launch {
                         if (copyJob?.isActive == true) {
                             onResult("Сначала останови текущее копирование", false)
                             return@launch
@@ -173,7 +202,7 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onLogout = { onResult ->
-                    lifecycleScope.launch {
+                    AppRuntime.scope.launch {
                         if (copyJob?.isActive == true) {
                             onResult("Сначала останови текущее копирование", false)
                             return@launch
@@ -196,7 +225,7 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onLoadTopics = { chat, onTopics, onError ->
-                    lifecycleScope.launch {
+                    AppRuntime.scope.launch {
                         if (copyJob?.isActive == true) {
                             onError("Не загружай темы во время копирования")
                             return@launch
@@ -243,6 +272,9 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onStartCopy = { config, reset, allowRetry, onProgress, onDone, onError ->
+                    AppRuntime.progressSink = onProgress
+                    AppRuntime.doneSink = onDone
+                    AppRuntime.errorSink = onError
                     val client = tdClient
                     if (client == null) {
                         onError("Сначала подключи Telegram")
@@ -251,29 +283,44 @@ class MainActivity : ComponentActivity() {
                     } else {
                         val control = CopyControl()
                         copyControl = control
-                        copyJob = lifecycleScope.launch {
+                        AppRuntime.paused = false
+                        AppRuntime.lastProgress = null
+                        val appContext = applicationContext
+                        val store = checkpointStore
+                        CopyService.start(appContext)
+                        copyJob = AppRuntime.scope.launch {
                             try {
-                                val summary = CopyEngine(client, checkpointStore).run(
+                                val summary = CopyEngine(client, store).run(
                                     config = config,
                                     resetProgress = reset,
                                     allowRetryOfUnconfirmedBatch = allowRetry,
                                     control = control,
-                                    onProgress = { value -> onProgress(value) }
+                                    onProgress = { value ->
+                                        AppRuntime.lastProgress = value
+                                        AppRuntime.progressSink?.invoke(value)
+                                        CopyService.update(
+                                            appContext,
+                                            value.phase + ": " + value.status +
+                                                "\nСкопировано: " + value.copied + " · Пропущено: " + value.skipped
+                                        )
+                                    }
                                 )
-                                onDone(summary)
+                                AppRuntime.doneSink?.invoke(summary)
                             } catch (e: CancellationException) {
-                                onError(e.message ?: "Копирование остановлено")
+                                AppRuntime.errorSink?.invoke(e.message ?: "Копирование остановлено")
                             } catch (e: Exception) {
-                                onError(e.message ?: "Ошибка копирования")
+                                AppRuntime.errorSink?.invoke(e.message ?: "Ошибка копирования")
                             } finally {
-                                copyControl = null
-                                copyJob = null
+                                AppRuntime.control = null
+                                AppRuntime.job = null
+                                AppRuntime.paused = false
+                                CopyService.stop(appContext)
                             }
                         }
                     }
                 },
-                onPauseCopy = { copyControl?.pause() },
-                onResumeCopy = { copyControl?.resume() },
+                onPauseCopy = { copyControl?.pause(); AppRuntime.paused = true },
+                onResumeCopy = { copyControl?.resume(); AppRuntime.paused = false },
                 onCancelCopy = { copyControl?.cancel() },
                 onLoadSavedTask = { checkpointStore.loadConfig() },
                 onHasActiveTask = { checkpointStore.hasActiveJob() },
@@ -285,10 +332,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing) {
-            copyControl?.cancel()
+        // A running copy keeps going in the foreground service; only close an idle session.
+        if (isFinishing && !AppRuntime.isCopying) {
             tdClient?.close()
             tdClient = null
+            AppRuntime.ready = false
         }
         super.onDestroy()
     }
@@ -325,11 +373,11 @@ private fun ArchiveApp(
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
 
-    var status by remember { mutableStateOf("Не подключено") }
-    var connected by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf(if (AppRuntime.isCopying) "Копирование выполняется" else "Не подключено") }
+    var connected by remember { mutableStateOf(AppRuntime.ready) }
     var authFeedback by remember { mutableStateOf("") }
     var authFeedbackSuccess by remember { mutableStateOf<Boolean?>(null) }
-    var chats by remember { mutableStateOf(emptyList<ChatOption>()) }
+    var chats by remember { mutableStateOf(AppRuntime.chats) }
 
     var sourceChat by remember { mutableStateOf<ChatOption?>(null) }
     var destinationChat by remember { mutableStateOf<ChatOption?>(null) }
@@ -357,17 +405,46 @@ private fun ArchiveApp(
     var disableNotifications by remember { mutableStateOf(true) }
     var dateFrom by remember { mutableStateOf("") }
     var dateTo by remember { mutableStateOf("") }
-    var batchSize by remember { mutableFloatStateOf(50f) }
-    var delaySeconds by remember { mutableFloatStateOf(1f) }
+    var batchSize by remember { mutableFloatStateOf(100f) }
+    var delaySeconds by remember { mutableFloatStateOf(2f) }
+    var burstLimit by remember { mutableFloatStateOf(200f) }
+    var cooldownSeconds by remember { mutableFloatStateOf(60f) }
     var permissionConfirmed by remember { mutableStateOf(false) }
 
-    var progress by remember { mutableStateOf<CopyProgress?>(null) }
-    var running by remember { mutableStateOf(false) }
-    var paused by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf(AppRuntime.lastProgress) }
+    var running by remember { mutableStateOf(AppRuntime.isCopying) }
+    var paused by remember { mutableStateOf(AppRuntime.paused) }
     var showResumeDialog by remember { mutableStateOf(false) }
     var savedConfig by remember { mutableStateOf(onLoadSavedTask()) }
     var savedTaskActive by remember { mutableStateOf(onHasActiveTask()) }
     var lastReport by remember { mutableStateOf(onLoadLastReport()) }
+
+    val handleProgress: (CopyProgress) -> Unit = { value -> progress = value; status = value.status }
+    val handleDone: (CopySummary) -> Unit = { summary ->
+        running = false
+        paused = false
+        savedTaskActive = false
+        lastReport = onLoadLastReport()
+        status = "Готово. Скопировано: " + summary.copied + ", пропущено: " + summary.skipped
+    }
+    val handleError: (String) -> Unit = { error ->
+        running = false
+        paused = false
+        lastReport = onLoadLastReport()
+        status = error
+        savedConfig = onLoadSavedTask()
+        savedTaskActive = onHasActiveTask()
+    }
+
+    LaunchedEffect(Unit) {
+        // The job lives in the process, not in this screen: re-attach after the screen is recreated.
+        AppRuntime.progressSink = handleProgress
+        AppRuntime.doneSink = handleDone
+        AppRuntime.errorSink = handleError
+        running = AppRuntime.isCopying
+        paused = AppRuntime.paused
+        if (!running) lastReport = onLoadLastReport()
+    }
 
     LaunchedEffect(initialApiId, initialApiHash) {
         val id = initialApiId.toIntOrNull()
@@ -380,7 +457,7 @@ private fun ArchiveApp(
                     authFeedback = "Сессия Telegram восстановлена"
                     authFeedbackSuccess = true
                 }
-            }, { value ->
+            }, {
                 chats = value
                 status = "Аккаунт подключён · загружено групп: " + value.size
             })
@@ -698,6 +775,28 @@ private fun ArchiveApp(
                             valueRange = 0f..60f,
                             steps = 59
                         )
+                        Text(
+                            "Лимит серии: " + (if (burstLimit.roundToInt() == 0) "без лимита" else burstLimit.roundToInt().toString() + " сообщений")
+                        )
+                        Slider(
+                            value = burstLimit,
+                            onValueChange = { burstLimit = it },
+                            valueRange = 0f..1000f,
+                            steps = 99
+                        )
+                        Text("Охлаждение после серии: " + cooldownSeconds.roundToInt() + " сек.")
+                        Slider(
+                            value = cooldownSeconds,
+                            onValueChange = { cooldownSeconds = it },
+                            valueRange = 0f..600f,
+                            steps = 59
+                        )
+                        Text(
+                            "Приложение отправляет серию (по умолчанию 200 сообщений), ждёт подтверждения доставки от Telegram, " +
+                                "затем делает паузу. Если Telegram ограничивает частоту, серия автоматически уменьшается, " +
+                                "а при FLOOD_WAIT приложение ждёт указанное время и повторяет.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
                         SettingToggle("Сохранять порядок сообщений", preserveMessageOrder) {
                             preserveMessageOrder = it
                         }
@@ -763,7 +862,9 @@ private fun ArchiveApp(
                                         preserveMessageOrder = preserveMessageOrder,
                                         disableNotifications = disableNotifications,
                                         batchSize = batchSize.roundToInt(),
-                                        delaySeconds = delaySeconds.roundToInt()
+                                        delaySeconds = delaySeconds.roundToInt(),
+                                        burstLimit = burstLimit.roundToInt(),
+                                        cooldownSeconds = cooldownSeconds.roundToInt()
                                     )
                                     progress = null
                                     running = true
@@ -773,20 +874,7 @@ private fun ArchiveApp(
                                     status = "Подготовка копирования…"
                                     onStartCopy(
                                         config, true, false,
-                                        { value -> progress = value; status = value.status },
-                                        { summary ->
-                                            running = false
-                                            savedTaskActive = false
-                                            lastReport = onLoadLastReport()
-                                            status = "Готово. Скопировано: " + summary.copied + ", пропущено: " + summary.skipped
-                                        },
-                                        { error ->
-                                            running = false
-                                            lastReport = onLoadLastReport()
-                                            status = error
-                                            savedConfig = onLoadSavedTask()
-                                            savedTaskActive = onHasActiveTask()
-                                        }
+                                        handleProgress, handleDone, handleError
                                     )
                                 }
                             },
@@ -850,6 +938,9 @@ private fun ArchiveApp(
                                     Text("Не скопировано: " + report.skipped)
                                     Text("Логических групп по 500: " + report.groupCount)
                                     Text("Запросов отправки: " + report.batchCount)
+                                    if (report.notes.isNotBlank()) {
+                                        Text("Подробности:\n" + report.notes)
+                                    }
                                     Text(
                                         "Время выполнения: " +
                                             (durationSeconds / 60L) + " мин " +
@@ -1008,20 +1099,7 @@ private fun ArchiveApp(
                                 paused = false
                                 onStartCopy(
                                     config, false, hasUnconfirmed,
-                                    { value -> progress = value; status = value.status },
-                                    { summary ->
-                                            running = false
-                                            savedTaskActive = false
-                                            lastReport = onLoadLastReport()
-                                            status = "Готово. Скопировано: " + summary.copied + ", пропущено: " + summary.skipped
-                                        },
-                                    { error ->
-                                            running = false
-                                            lastReport = onLoadLastReport()
-                                            status = error
-                                            savedConfig = onLoadSavedTask()
-                                            savedTaskActive = onHasActiveTask()
-                                        }
+                                    handleProgress, handleDone, handleError
                                 )
                             }
                         }

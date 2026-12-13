@@ -5,7 +5,11 @@ import io.github.tdlibandroid.ktx.TdClient
 import io.github.tdlibandroid.ktx.TdException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import org.drinkless.tdlib.TdApi
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,7 +51,9 @@ internal data class CopyConfig(
     val preserveMessageOrder: Boolean,
     val disableNotifications: Boolean,
     val batchSize: Int,
-    val delaySeconds: Int
+    val delaySeconds: Int,
+    val burstLimit: Int,
+    val cooldownSeconds: Int
 ) {
     fun toJson(): String {
         val ids = JSONArray()
@@ -77,6 +83,8 @@ internal data class CopyConfig(
             .put("disableNotifications", disableNotifications)
             .put("batchSize", batchSize)
             .put("delaySeconds", delaySeconds)
+            .put("burstLimit", burstLimit)
+            .put("cooldownSeconds", cooldownSeconds)
             .toString()
     }
 
@@ -108,7 +116,9 @@ internal data class CopyConfig(
                 preserveMessageOrder = j.optBoolean("preserveMessageOrder", true),
                 disableNotifications = j.optBoolean("disableNotifications", true),
                 batchSize = j.optInt("batchSize", 50).coerceIn(1, 100),
-                delaySeconds = j.optInt("delaySeconds", 1).coerceIn(0, 60)
+                delaySeconds = j.optInt("delaySeconds", 1).coerceIn(0, 60),
+                burstLimit = j.optInt("burstLimit", 200).coerceIn(0, 5000),
+                cooldownSeconds = j.optInt("cooldownSeconds", 60).coerceIn(0, 3600)
             )
         } catch (_: Exception) {
             null
@@ -136,7 +146,8 @@ internal data class CopySummary(
     val finishedAtMillis: Long = 0L,
     val sourceTitle: String = "",
     val destinationTitle: String = "",
-    val result: String = "Завершено"
+    val result: String = "Завершено",
+    val notes: String = ""
 ) {
     fun toJson(): String = JSONObject()
         .put("eligible", eligible)
@@ -150,6 +161,7 @@ internal data class CopySummary(
         .put("sourceTitle", sourceTitle)
         .put("destinationTitle", destinationTitle)
         .put("result", result)
+        .put("notes", notes)
         .toString()
 
     companion object {
@@ -166,7 +178,8 @@ internal data class CopySummary(
                 finishedAtMillis = json.optLong("finishedAtMillis"),
                 sourceTitle = json.optString("sourceTitle"),
                 destinationTitle = json.optString("destinationTitle"),
-                result = json.optString("result", "Неизвестно")
+                result = json.optString("result", "Неизвестно"),
+                notes = json.optString("notes")
             )
         } catch (_: Exception) {
             null
@@ -292,6 +305,40 @@ internal class CopyCheckpointStore(context: Context) {
     }
 }
 
+internal sealed class SendState {
+    object Ok : SendState()
+    class Failed(val error: TdApi.Error) : SendState()
+}
+
+/**
+ * TDLib's forwardMessages only QUEUES messages and returns instantly with temporary ids.
+ * The real result arrives later as updateMessageSendSucceeded / updateMessageSendFailed.
+ * The old engine ignored them, so it reported "copied" for messages that were still queued
+ * (or silently failed). This tracker lets the engine wait for the real delivery result.
+ */
+internal object SendTracker {
+    private val states = ConcurrentHashMap<Long, SendState>()
+    private val seen = AtomicLong(0)
+
+    fun updatesSeen(): Long = seen.get()
+
+    fun onUpdate(update: Any?) {
+        when (update) {
+            is TdApi.UpdateMessageSendSucceeded -> {
+                states[update.oldMessageId] = SendState.Ok
+                seen.incrementAndGet()
+            }
+            is TdApi.UpdateMessageSendFailed -> {
+                states[update.oldMessageId] = SendState.Failed(update.error)
+                seen.incrementAndGet()
+            }
+            else -> Unit
+        }
+    }
+
+    fun take(id: Long): SendState? = states.remove(id)
+}
+
 internal class CopyEngine(
     private val client: TdClient,
     private val checkpoint: CopyCheckpointStore
@@ -299,9 +346,27 @@ internal class CopyEngine(
     private companion object {
         // Logical reporting groups. Each Telegram request still respects the API limit of 100.
         const val LOGICAL_GROUP_SIZE = 500
+        const val MAX_RETRIES = 6
+        val RETRY_AFTER = Regex("(?:FLOOD_WAIT_|SLOWMODE_WAIT_|retry after )(\\d+)", RegexOption.IGNORE_CASE)
     }
 
     private data class MessageRef(val id: Long, val albumId: Long)
+
+    private class BatchOutcome {
+        var accepted = 0
+        var rejected = 0
+        var throttledSeconds = 0L
+        fun merge(o: BatchOutcome) {
+            accepted += o.accepted
+            rejected += o.rejected
+            throttledSeconds = maxOf(throttledSeconds, o.throttledSeconds)
+        }
+    }
+
+    private val notes = LinkedHashMap<String, Int>()
+    private fun note(reason: String, count: Int = 1) {
+        notes[reason] = (notes[reason] ?: 0) + count
+    }
 
     suspend fun run(
         config: CopyConfig,
@@ -311,6 +376,7 @@ internal class CopyEngine(
         onProgress: suspend (CopyProgress) -> Unit
     ): CopySummary {
         val startedAt = System.currentTimeMillis()
+        notes.clear()
         var scannedNow = 0
         var eligibleNow = 0
         var copiedNow = 0
@@ -331,8 +397,18 @@ internal class CopyEngine(
             finishedAtMillis = System.currentTimeMillis(),
             sourceTitle = config.sourceChatTitle,
             destinationTitle = config.destinationChatTitle,
-            result = result
+            result = result,
+            notes = notes.entries.joinToString("\n") { it.key + ": " + it.value }
         )
+
+        suspend fun report(phase: String, text: String) {
+            onProgress(
+                CopyProgress(
+                    phase, scannedNow, eligibleNow,
+                    copiedBefore + copiedNow, skippedBefore + skippedNow, text
+                )
+            )
+        }
 
         try {
             validateConfig(config)
@@ -357,7 +433,8 @@ internal class CopyEngine(
             val candidates = scanHistory(
                 config,
                 checkpoint.lastCopiedMessageId(),
-                control
+                control,
+                { phase, text -> report(phase, text) }
             ) { value ->
                 scannedNow = value.scanned
                 eligibleNow = value.eligible
@@ -369,17 +446,17 @@ internal class CopyEngine(
                 checkpoint.markComplete()
                 val summary = makeSummary("Завершено")
                 checkpoint.saveLastReport(summary)
-                onProgress(
-                    CopyProgress(
-                        "Готово", scannedNow, eligibleNow,
-                        summary.copied, summary.skipped,
-                        "Новых подходящих сообщений нет"
-                    )
-                )
+                report("Готово", "Новых подходящих сообщений нет")
                 return summary
             }
 
             groupsCount = (candidates.size + LOGICAL_GROUP_SIZE - 1) / LOGICAL_GROUP_SIZE
+
+            // Burst control: send up to `burstLimit` messages, then cool down.
+            val configuredBurst = if (config.burstLimit > 0) config.burstLimit else Int.MAX_VALUE
+            var effectiveBurst = configuredBurst
+            var sentInBurst = 0
+
             var index = 0
             while (index < candidates.size) {
                 control.checkpoint()
@@ -401,75 +478,64 @@ internal class CopyEngine(
                 checkpoint.markBatchStarted(firstId, lastId)
                 batchCount++
 
-                val request = TdApi.ForwardMessages().apply {
-                    chatId = config.destinationChatId
-                    topicId = if (config.destinationTopicId > 0) {
-                        TdApi.MessageTopicForum(config.destinationTopicId)
-                    } else {
-                        null
-                    }
-                    fromChatId = config.sourceChatId
-                    messageIds = ids.toLongArray()
-                    options = TdApi.MessageSendOptions().apply {
-                        disableNotification = config.disableNotifications
-                    }
-                    sendCopy = true
-                    removeCaption = config.removeCaptions
+                val outcome = sendBatchConfirmed(config, ids, control, true) { phase, text ->
+                    report(phase, text)
                 }
 
-                val result = sendRespectingFloodWait(
-                    request = request,
-                    control = control,
-                    scanned = scannedNow,
-                    eligible = candidates.size,
-                    copied = copiedBefore + copiedNow,
-                    skipped = skippedBefore + skippedNow,
-                    onProgress = onProgress
-                )
-
-                // TDLib returns null placeholders for messages Telegram refused to copy.
-                val accepted = result.messages.count { it != null }.coerceAtMost(ids.size)
-                val rejected = (ids.size - accepted).coerceAtLeast(0)
-                checkpoint.markBatchCompleted(lastId, accepted, rejected)
-                copiedNow += accepted
-                skippedNow += rejected
+                checkpoint.markBatchCompleted(lastId, outcome.accepted, outcome.rejected)
+                copiedNow += outcome.accepted
+                skippedNow += outcome.rejected
                 index = end
+                sentInBurst += ids.size
 
-                val processedInGroup = index - groupStart
-                onProgress(
-                    CopyProgress(
-                        "Копирование",
-                        scannedNow,
-                        candidates.size,
-                        copiedBefore + copiedNow,
-                        skippedBefore + skippedNow,
-                        "Группа ${groupIndex + 1}/${groupsCount}: обработано ${processedInGroup} из ${groupEnd - groupStart}; всего ${index} из ${candidates.size}"
-                    )
+                if (outcome.throttledSeconds > 0L) {
+                    // Telegram pushed back: shrink the burst so the next ones stay under the limit.
+                    effectiveBurst = maxOf(20, minOf(effectiveBurst, sentInBurst) * 6 / 10)
+                }
+
+                val burstText = if (effectiveBurst == Int.MAX_VALUE) "без лимита серии"
+                else "серия $sentInBurst/$effectiveBurst"
+                report(
+                    "Копирование",
+                    "Группа ${groupIndex + 1}/$groupsCount: всего $index из ${candidates.size} · $burstText"
                 )
 
-                if (index < candidates.size && config.delaySeconds > 0) {
-                    delay(config.delaySeconds * 1_000L)
+                if (index < candidates.size) {
+                    if (sentInBurst >= effectiveBurst) {
+                        sentInBurst = 0
+                        if (config.cooldownSeconds > 0) {
+                            countdown(
+                                config.cooldownSeconds.toLong(), control, "Пауза между сериями",
+                                { left -> "Отправлено $index из ${candidates.size}. Охлаждение: $left сек." },
+                                { phase, text -> report(phase, text) }
+                            )
+                        }
+                        if (effectiveBurst < configuredBurst) {
+                            effectiveBurst = minOf(configuredBurst, effectiveBurst + 20)
+                        }
+                    } else if (config.delaySeconds > 0) {
+                        countdown(
+                            config.delaySeconds.toLong(), control, "Копирование",
+                            { left -> "Пауза между пачками: $left сек." },
+                            { phase, text -> report(phase, text) }
+                        )
+                    }
                 }
             }
 
             checkpoint.markComplete()
             val summary = makeSummary("Завершено")
             checkpoint.saveLastReport(summary)
-            onProgress(
-                CopyProgress(
-                    "Готово",
-                    scannedNow,
-                    candidates.size,
-                    summary.copied,
-                    summary.skipped,
-                    "Задача завершена"
-                )
-            )
+            report("Готово", "Задача завершена")
             return summary
         } catch (cancelled: CancellationException) {
+            copiedBefore = checkpoint.copiedCount(); copiedNow = 0
+            skippedBefore = checkpoint.skippedCount(); skippedNow = 0
             runCatching { checkpoint.saveLastReport(makeSummary("Остановлено: задача прервана")) }
             throw cancelled
         } catch (error: Exception) {
+            copiedBefore = checkpoint.copiedCount(); copiedNow = 0
+            skippedBefore = checkpoint.skippedCount(); skippedNow = 0
             runCatching {
                 checkpoint.saveLastReport(
                     makeSummary("Ошибка: ${error.message ?: error.javaClass.simpleName}")
@@ -479,10 +545,13 @@ internal class CopyEngine(
         }
     }
 
+    // ------------------------------------------------------------------ history scan
+
     private suspend fun scanHistory(
         config: CopyConfig,
         lastCopiedId: Long,
         control: CopyControl,
+        report: suspend (String, String) -> Unit,
         onProgress: suspend (CopyProgress) -> Unit
     ): List<MessageRef> {
         val fromDate = dateBoundary(config.dateFrom, false)
@@ -495,11 +564,13 @@ internal class CopyEngine(
         require(topicIds.isNotEmpty()) { "Не загружен список тем исходной супергруппы" }
 
         val found = ArrayList<MessageRef>()
-        val seen = HashSet<Long>()
+        val taken = HashSet<Long>()
         var scanned = 0
 
         for (topicId in topicIds) {
             var cursor = 0L
+            var emptyPages = 0
+            val visited = HashSet<Long>()
             while (true) {
                 control.checkpoint()
                 val historyRequest: TdApi.Function<TdApi.Messages> = if (topicId > 0) {
@@ -519,28 +590,28 @@ internal class CopyEngine(
                         onlyLocal = false
                     }
                 }
-                val page: TdApi.Messages = sendRespectingFloodWait(
-                    request = historyRequest,
-                    control = control,
-                    scanned = scanned,
-                    eligible = found.size,
-                    copied = checkpoint.copiedCount(),
-                    skipped = checkpoint.skippedCount(),
-                    onProgress = onProgress
-                )
-
+                val page: TdApi.Messages = sendRespectingFloodWait(historyRequest, control, report)
                 val messages = page.messages
-                if (messages.isEmpty()) break
-                val minId = messages.minOf { it.id }
 
-                for (message in messages) {
+                // TDLib may return an empty page or only the cursor message while the history
+                // is still being loaded. Only several consecutive "nothing new" pages mean the end.
+                val fresh = messages.filter { visited.add(it.id) }
+                if (fresh.isEmpty()) {
+                    emptyPages++
+                    if (emptyPages > 3) break
+                    delay(1_000L * emptyPages)
+                    continue
+                }
+                emptyPages = 0
+
+                for (message in fresh) {
                     scanned++
                     val alreadyPassed = if (config.preserveMessageOrder) {
                         message.id <= lastCopiedId
                     } else {
                         message.id >= lastCopiedId
                     }
-                    if (alreadyPassed || !seen.add(message.id)) continue
+                    if (alreadyPassed || !taken.add(message.id)) continue
                     if (fromDate != null && message.date.toLong() < fromDate) continue
                     if (toDateExclusive != null && message.date.toLong() >= toDateExclusive) continue
                     if (!isSelectedContent(message.content, config)) continue
@@ -551,13 +622,16 @@ internal class CopyEngine(
                     CopyProgress(
                         "Сканирование", scanned, found.size,
                         checkpoint.copiedCount(), checkpoint.skippedCount(),
-                        "Просмотрено " + scanned + " сообщений; подходит " + found.size
+                        "Просмотрено $scanned сообщений; подходит ${found.size}"
                     )
                 )
 
-                // TDLib may return fewer than 100 messages even when older history exists.
-                // Continue until the history is empty or the cursor stops moving.
-                if (minId <= 0L || (cursor != 0L && minId >= cursor)) break
+                val minId = messages.minOf { it.id }
+                if (minId <= 1L) break
+                // History is newest-first: once we reach what was already copied, stop early.
+                if (config.preserveMessageOrder && lastCopiedId > 0L && minId <= lastCopiedId) break
+                // Older than the requested date range: nothing more to find.
+                if (fromDate != null && messages.all { it.date.toLong() < fromDate }) break
                 cursor = minId
             }
         }
@@ -570,44 +644,282 @@ internal class CopyEngine(
         return found
     }
 
+    // ------------------------------------------------------------------ sending
+
+    private fun buildForward(config: CopyConfig, ids: List<Long>) = TdApi.ForwardMessages().apply {
+        chatId = config.destinationChatId
+        topicId = if (config.destinationTopicId > 0) {
+            TdApi.MessageTopicForum(config.destinationTopicId)
+        } else {
+            null
+        }
+        fromChatId = config.sourceChatId
+        messageIds = ids.toLongArray()
+        options = TdApi.MessageSendOptions().apply {
+            disableNotification = config.disableNotifications
+        }
+        sendCopy = true
+        removeCaption = config.removeCaptions
+    }
+
+    /**
+     * Forwards [ids] and WAITS until Telegram confirms every message (or reports an error).
+     * Retriable errors (flood / slow mode / 5xx) are retried after the required pause.
+     */
+    private suspend fun sendBatchConfirmed(
+        config: CopyConfig,
+        ids: List<Long>,
+        control: CopyControl,
+        salvageOnCancel: Boolean,
+        report: suspend (String, String) -> Unit
+    ): BatchOutcome {
+        val outcome = BatchOutcome()
+        var pending: List<Long> = ids
+        var attempt = 0
+        var requestErrors = 0
+        while (pending.isNotEmpty()) {
+            attempt++
+            if (attempt > MAX_RETRIES) {
+                outcome.rejected += pending.size
+                note("Не доставлено после $MAX_RETRIES попыток", pending.size)
+                break
+            }
+            val result: TdApi.Messages = try {
+                sendRespectingFloodWait(buildForward(config, pending), control, report)
+            } catch (error: TdException) {
+                if (pending.size > 1) {
+                    // One bad message must not sink the whole batch: split and retry halves.
+                    val mid = pending.size / 2
+                    outcome.merge(sendBatchConfirmed(config, pending.subList(0, mid), control, false, report))
+                    outcome.merge(sendBatchConfirmed(config, pending.subList(mid, pending.size), control, false, report))
+                    return outcome
+                }
+                requestErrors++
+                if (requestErrors <= 3) {
+                    delay(5_000L)
+                    attempt--
+                    continue
+                }
+                outcome.rejected++
+                note("Ошибка запроса: " + (error.message ?: "").take(80))
+                return outcome
+            }
+
+            val tempToSource = LinkedHashMap<Long, Long>()
+            val messages = result.messages
+            for (i in pending.indices) {
+                val m = messages.getOrNull(i)
+                if (m == null) {
+                    outcome.rejected++
+                    note("Telegram отказал в копировании (защита контента, права или тип)")
+                } else {
+                    tempToSource[m.id] = pending[i]
+                }
+            }
+
+            pending = awaitDelivery(
+                config, tempToSource, control, outcome, salvageOnCancel && attempt == 1, report
+            )
+        }
+        return outcome
+    }
+
+    private suspend fun awaitDelivery(
+        config: CopyConfig,
+        tempToSource: LinkedHashMap<Long, Long>,
+        control: CopyControl,
+        outcome: BatchOutcome,
+        salvageOnCancel: Boolean,
+        report: suspend (String, String) -> Unit
+    ): List<Long> {
+        if (tempToSource.isEmpty()) return emptyList()
+        val unresolved = LinkedHashMap(tempToSource)
+        val confirmed = HashSet<Long>()
+        val retryList = ArrayList<Pair<Long, Long>>() // temp id -> source id
+        val brokenTemps = ArrayList<Long>()
+        var retryAfter = 0L
+        val total = tempToSource.size
+        val startedAt = System.currentTimeMillis()
+        val updatesAtStart = SendTracker.updatesSeen()
+        var lastFallback = startedAt
+        var lastReport = 0L
+
+        try {
+            while (unresolved.isNotEmpty()) {
+                control.checkpoint()
+
+                val iterator = unresolved.entries.iterator()
+                while (iterator.hasNext()) {
+                    val entry = iterator.next()
+                    when (val state = SendTracker.take(entry.key)) {
+                        is SendState.Ok -> {
+                            outcome.accepted++
+                            confirmed.add(entry.key)
+                            iterator.remove()
+                        }
+                        is SendState.Failed -> {
+                            iterator.remove()
+                            val text = state.error.message ?: ""
+                            val code = state.error.code
+                            val wait = retryAfterSeconds(text)
+                            val retriable = code == 429 || code >= 500 || wait != null ||
+                                text.contains("FLOOD", true) || text.contains("SLOWMODE", true)
+                            if (retriable) {
+                                val w = wait ?: 5L
+                                retryList.add(entry.key to entry.value)
+                                retryAfter = maxOf(retryAfter, w)
+                                outcome.throttledSeconds = maxOf(outcome.throttledSeconds, w)
+                            } else {
+                                outcome.rejected++
+                                brokenTemps.add(entry.key)
+                                note("Ошибка Telegram: " + text.take(80))
+                            }
+                        }
+                        null -> Unit
+                    }
+                }
+                if (unresolved.isEmpty()) break
+
+                val now = System.currentTimeMillis()
+                val elapsed = (now - startedAt) / 1000L
+                if (elapsed >= 45L) outcome.throttledSeconds = maxOf(outcome.throttledSeconds, elapsed)
+
+                if (now - lastReport >= 1_500L) {
+                    lastReport = now
+                    report(
+                        "Доставка",
+                        "Подтверждено ${total - unresolved.size} из $total" +
+                            if (elapsed >= 15L) ". Telegram держит очередь, жду ($elapsed с)…" else "…"
+                    )
+                }
+
+                // Safety net if the update stream never delivers send results.
+                if (now - lastFallback > 30_000L && SendTracker.updatesSeen() == updatesAtStart) {
+                    lastFallback = now
+                    fallbackPoll(config.destinationChatId, unresolved, outcome, brokenTemps)
+                }
+                delay(400)
+            }
+
+            deleteLocal(config.destinationChatId, brokenTemps)
+            if (retryList.isEmpty()) return emptyList()
+
+            // TDLib may auto-resend a flood-limited message itself. Wait out the limit first,
+            // and only re-forward what is still not delivered (avoids duplicates).
+            countdown(
+                retryAfter + 3L, control, "Ожидание Telegram",
+                { left -> "Лимит Telegram: жду $left сек., потом повторю ${retryList.size} сообщ." },
+                report
+            )
+            val stillFailed = ArrayList<Pair<Long, Long>>()
+            for (pair in retryList) {
+                val state = SendTracker.take(pair.first)
+                if (state is SendState.Ok) outcome.accepted++ else stillFailed.add(pair)
+            }
+            deleteLocal(config.destinationChatId, stillFailed.map { it.first })
+            return stillFailed.map { it.second }
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching {
+                    client.send(
+                        TdApi.DeleteMessages(config.destinationChatId, unresolved.keys.toLongArray(), false)
+                    )
+                }
+                if (salvageOnCancel) {
+                    var prefixLast = 0L
+                    var prefixCount = 0
+                    for (entry in tempToSource.entries) {
+                        if (entry.key in confirmed) {
+                            prefixLast = entry.value
+                            prefixCount++
+                        } else break
+                    }
+                    if (prefixCount > 0) {
+                        checkpoint.markBatchCompleted(prefixLast, prefixCount, 0)
+                    } else {
+                        checkpoint.clearUnconfirmedBatch()
+                    }
+                }
+            }
+            throw cancelled
+        }
+    }
+
+    private suspend fun fallbackPoll(
+        chatId: Long,
+        unresolved: MutableMap<Long, Long>,
+        outcome: BatchOutcome,
+        brokenTemps: MutableList<Long>
+    ) {
+        val iterator = unresolved.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            try {
+                val message: TdApi.Message = client.send(TdApi.GetMessage(chatId, entry.key))
+                val sending = message.sendingState
+                if (sending is TdApi.MessageSendingStateFailed) {
+                    outcome.rejected++
+                    brokenTemps.add(entry.key)
+                    note("Ошибка Telegram: " + (sending.error.message ?: "").take(80))
+                    iterator.remove()
+                }
+            } catch (_: TdException) {
+                // Temporary id no longer exists: the message has been replaced by the real one.
+                outcome.accepted++
+                iterator.remove()
+            }
+        }
+    }
+
+    private suspend fun deleteLocal(chatId: Long, ids: List<Long>) {
+        if (ids.isEmpty()) return
+        runCatching { client.send(TdApi.DeleteMessages(chatId, ids.toLongArray(), false)) }
+    }
+
+    private suspend fun countdown(
+        seconds: Long,
+        control: CopyControl,
+        phase: String,
+        text: (Long) -> String,
+        report: suspend (String, String) -> Unit
+    ) {
+        val until = System.currentTimeMillis() + seconds * 1_000L
+        while (true) {
+            control.checkpoint()
+            val left = until - System.currentTimeMillis()
+            if (left <= 0L) break
+            report(phase, text((left + 999L) / 1_000L))
+            delay(minOf(1_000L, left))
+        }
+    }
+
     private suspend fun <T : TdApi.Object> sendRespectingFloodWait(
         request: TdApi.Function<T>,
         control: CopyControl,
-        scanned: Int,
-        eligible: Int,
-        copied: Int,
-        skipped: Int,
-        onProgress: suspend (CopyProgress) -> Unit
+        report: suspend (String, String) -> Unit
     ): T {
         while (true) {
             control.checkpoint()
             try {
                 return client.send(request)
             } catch (error: TdException) {
-                val seconds = parseFloodWait(error)
-                    ?: throw error
-                val until = System.currentTimeMillis() + seconds * 1_000L
-                while (System.currentTimeMillis() < until) {
-                    control.checkpoint()
-                    val remaining = ((until - System.currentTimeMillis()).coerceAtLeast(0L) + 999L) / 1_000L
-                    onProgress(
-                        CopyProgress(
-                            "Ожидание Telegram", scanned, eligible, copied, skipped,
-                            "Telegram ограничил частоту запросов. Пауза: " + remaining + " сек."
-                        )
-                    )
-                    delay(minOf(1_000L, (until - System.currentTimeMillis()).coerceAtLeast(1L)))
-                }
+                val seconds = parseFloodWait(error) ?: throw error
+                countdown(
+                    seconds + 1L, control, "Ожидание Telegram",
+                    { left -> "Telegram ограничил частоту запросов. Пауза: $left сек." },
+                    report
+                )
             }
         }
     }
 
+    private fun retryAfterSeconds(message: String): Long? =
+        RETRY_AFTER.find(message)?.groupValues?.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L }
+
     private fun parseFloodWait(error: TdException): Long? {
-        val message = error.message ?: ""
-        val match = Regex("(?:FLOOD_WAIT_|retry after )(\\d+)", RegexOption.IGNORE_CASE).find(message)
-        val parsed = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+        val parsed = retryAfterSeconds(error.message ?: "")
         return when {
-            parsed != null && parsed > 0L -> parsed
+            parsed != null -> parsed
             error.isFloodWait && error.floodWaitSeconds > 0L -> error.floodWaitSeconds
             else -> null
         }
@@ -673,6 +985,8 @@ internal class CopyEngine(
         }
         require(config.batchSize in 1..100) { "Размер пачки должен быть от 1 до 100" }
         require(config.delaySeconds in 0..60) { "Пауза между пачками должна быть от 0 до 60 секунд" }
+        require(config.burstLimit in 0..5000) { "Лимит серии должен быть от 0 до 5000" }
+        require(config.cooldownSeconds in 0..3600) { "Охлаждение должно быть от 0 до 3600 секунд" }
         require(
             config.copyText || config.copyPhotos || config.copyVideos || config.copyDocuments ||
                 config.copyAudio || config.copyStickers || config.copyOther
