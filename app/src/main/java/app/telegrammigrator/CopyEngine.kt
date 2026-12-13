@@ -312,7 +312,9 @@ internal class CopyEngine(
                 skipped = skippedBefore + skippedNow,
                 onProgress = onProgress
             )
-            val accepted = result.messages.size
+            // TDLib keeps null placeholders for source messages that Telegram refused to copy.
+            // Count only non-null results; the array length is not the number actually sent.
+            val accepted = result.messages.count { it != null }.coerceAtMost(ids.size)
             val rejected = (ids.size - accepted).coerceAtLeast(0)
             checkpoint.markBatchCompleted(lastId, accepted, rejected)
             copiedNow += accepted
@@ -503,12 +505,19 @@ internal class CopyEngine(
         is TdApi.MessagePhoto -> config.copyPhotos
         is TdApi.MessageVideo -> config.copyVideos
         is TdApi.MessageVideoNote -> config.copyVideos
-        is TdApi.MessageDocument -> config.copyDocuments
+        // Videos sent "as file" arrive as MessageDocument, not MessageVideo.
+        is TdApi.MessageDocument -> if (isVideoDocument(content)) config.copyVideos else config.copyDocuments
         is TdApi.MessageAudio -> config.copyAudio
         is TdApi.MessageVoiceNote -> config.copyAudio
         is TdApi.MessageAnimation -> config.copyStickers
         is TdApi.MessageSticker -> config.copyStickers
         else -> config.copyOther
+    }
+
+    private fun isVideoDocument(content: TdApi.MessageDocument): Boolean {
+        val document = content.document
+        return document.mimeType.startsWith("video/", ignoreCase = true) ||
+            document.attributes.any { it is TdApi.DocumentAttributeVideo }
     }
 
     private fun dateBoundary(value: String, exclusiveEnd: Boolean): Long? {
