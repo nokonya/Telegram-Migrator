@@ -381,7 +381,6 @@ internal class CopyEngine(
 
             groupsCount = (candidates.size + LOGICAL_GROUP_SIZE - 1) / LOGICAL_GROUP_SIZE
             var index = 0
-            var copiedNowLocal: Int
             while (index < candidates.size) {
                 control.checkpoint()
 
