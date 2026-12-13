@@ -777,12 +777,12 @@ private fun ArchiveApp(
                                         { summary ->
                                             running = false
                                             savedTaskActive = false
-                                            status = "Готово. Скопировано: " + summary.copied
-                                         lastReport = onLoadLastReport() + ", пропущено: " + summary.skipped
+                                            lastReport = onLoadLastReport()
+                                            status = "Готово. Скопировано: " + summary.copied + ", пропущено: " + summary.skipped
                                         },
                                         { error ->
                                             running = false
-                                         lastReport = onLoadLastReport()
+                                            lastReport = onLoadLastReport()
                                             status = error
                                             savedConfig = onLoadSavedTask()
                                             savedTaskActive = onHasActiveTask()
@@ -1010,18 +1010,18 @@ private fun ArchiveApp(
                                     config, false, hasUnconfirmed,
                                     { value -> progress = value; status = value.status },
                                     { summary ->
-                                        running = false
-                                        savedTaskActive = false
-                                        status = "Готово. Скопировано: " + summary.copied
-                                         lastReport = onLoadLastReport()
-                                    },
+                                            running = false
+                                            savedTaskActive = false
+                                            lastReport = onLoadLastReport()
+                                            status = "Готово. Скопировано: " + summary.copied + ", пропущено: " + summary.skipped
+                                        },
                                     { error ->
-                                        running = false
-                                         lastReport = onLoadLastReport()
-                                        status = error
-                                        savedConfig = onLoadSavedTask()
-                                        savedTaskActive = onHasActiveTask()
-                                    }
+                                            running = false
+                                            lastReport = onLoadLastReport()
+                                            status = error
+                                            savedConfig = onLoadSavedTask()
+                                            savedTaskActive = onHasActiveTask()
+                                        }
                                 )
                             }
                         }
