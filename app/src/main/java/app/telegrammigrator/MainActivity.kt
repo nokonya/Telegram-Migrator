@@ -187,6 +187,8 @@ class MainActivity : ComponentActivity() {
                             client.send(TdApi.LogOut())
                             client.close()
                             if (tdClient === client) tdClient = null
+                            // Clear credentials only after an explicit successful logout.
+                            authPrefs.edit().clear().commit()
                             onResult("Выход из аккаунта выполнен", true)
                         } catch (e: Exception) {
                             onResult("Не удалось выйти: " + (e.message ?: "ошибка Telegram"), false)
