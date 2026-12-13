@@ -46,14 +46,18 @@ jobs:
       - name: Prepare persistent signing key
         env:
           MIGRATOR_KEYSTORE_BASE64: ${{ secrets.MIGRATOR_KEYSTORE_BASE64 }}
+          MIGRATOR_KEYSTORE_PASSWORD: ${{ secrets.MIGRATOR_KEYSTORE_PASSWORD }}
+          MIGRATOR_KEY_ALIAS: ${{ secrets.MIGRATOR_KEY_ALIAS }}
+          MIGRATOR_KEY_PASSWORD: ${{ secrets.MIGRATOR_KEY_PASSWORD }}
         shell: bash
         run: |
-          if [ -n "$MIGRATOR_KEYSTORE_BASE64" ]; then
-            echo "$MIGRATOR_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/telegram-migrator.jks"
-            echo "MIGRATOR_KEYSTORE_PATH=$RUNNER_TEMP/telegram-migrator.jks" >> "$GITHUB_ENV"
-          else
-            echo "Persistent signing key is not configured; using the default debug key."
+          if [ -z "$MIGRATOR_KEYSTORE_BASE64" ] || [ -z "$MIGRATOR_KEYSTORE_PASSWORD" ] || [ -z "$MIGRATOR_KEY_ALIAS" ] || [ -z "$MIGRATOR_KEY_PASSWORD" ]; then
+            echo "::error::Persistent signing secrets are required. Add all four MIGRATOR_* repository secrets before building; otherwise updates cannot reliably preserve app data."
+            exit 1
           fi
+          echo "$MIGRATOR_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/telegram-migrator.jks"
+          keytool -list -keystore "$RUNNER_TEMP/telegram-migrator.jks" -storepass "$MIGRATOR_KEYSTORE_PASSWORD" -alias "$MIGRATOR_KEY_ALIAS" >/dev/null
+          echo "MIGRATOR_KEYSTORE_PATH=$RUNNER_TEMP/telegram-migrator.jks" >> "$GITHUB_ENV"
 
       - name: Build debug APK
         env:
