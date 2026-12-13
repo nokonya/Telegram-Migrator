@@ -516,8 +516,7 @@ internal class CopyEngine(
 
     private fun isVideoDocument(content: TdApi.MessageDocument): Boolean {
         val document = content.document
-        return document.mimeType.startsWith("video/", ignoreCase = true) ||
-            document.attributes.any { it is TdApi.DocumentAttributeVideo }
+        return document.mimeType.startsWith("video/", ignoreCase = true)
     }
 
     private fun dateBoundary(value: String, exclusiveEnd: Boolean): Long? {
