@@ -44,13 +44,16 @@ jobs:
           "$SDKMANAGER" --sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Prepare persistent signing key
-        if: ${{ secrets.MIGRATOR_KEYSTORE_BASE64 != '' }}
         env:
           MIGRATOR_KEYSTORE_BASE64: ${{ secrets.MIGRATOR_KEYSTORE_BASE64 }}
         shell: bash
         run: |
-          echo "$MIGRATOR_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/telegram-migrator.jks"
-          echo "MIGRATOR_KEYSTORE_PATH=$RUNNER_TEMP/telegram-migrator.jks" >> "$GITHUB_ENV"
+          if [ -n "$MIGRATOR_KEYSTORE_BASE64" ]; then
+            echo "$MIGRATOR_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/telegram-migrator.jks"
+            echo "MIGRATOR_KEYSTORE_PATH=$RUNNER_TEMP/telegram-migrator.jks" >> "$GITHUB_ENV"
+          else
+            echo "Persistent signing key is not configured; using the default debug key."
+          fi
 
       - name: Build debug APK
         env:
