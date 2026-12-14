@@ -12,7 +12,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.tdlibandroid.ktx.TdClient
@@ -271,6 +279,21 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 },
+                onResolveLink = { url, onOk, onError ->
+                    AppRuntime.scope.launch {
+                        try {
+                            val client = tdClient ?: throw IllegalStateException("Сначала подключи Telegram")
+                            val clean = url.trim()
+                            val info: TdApi.MessageLinkInfo = client.send(TdApi.GetMessageLinkInfo(clean))
+                            val msg = info.message ?: throw IllegalStateException(
+                                "Сообщение не найдено или недоступно (удалено, либо ты не состоишь в группе)"
+                            )
+                            onOk(LinkInfo(msg.chatId, linkTopicOf(clean), msg.id, msg.date))
+                        } catch (e: Exception) {
+                            onError(e.message ?: "Не удалось разобрать ссылку")
+                        }
+                    }
+                },
                 onStartCopy = { config, reset, allowRetry, onProgress, onDone, onError ->
                     AppRuntime.progressSink = onProgress
                     AppRuntime.doneSink = onDone
@@ -352,6 +375,7 @@ private fun ArchiveApp(
     onPassword: (String, (String, Boolean) -> Unit) -> Unit,
     onLogout: ((String, Boolean) -> Unit) -> Unit,
     onLoadTopics: (ChatOption, (List<TopicOption>) -> Unit, (String) -> Unit) -> Unit,
+    onResolveLink: (String, (LinkInfo) -> Unit, (String) -> Unit) -> Unit,
     onStartCopy: (
         CopyConfig, Boolean, Boolean,
         (CopyProgress) -> Unit,
@@ -411,6 +435,23 @@ private fun ArchiveApp(
     var cooldownSeconds by remember { mutableFloatStateOf(60f) }
     var permissionConfirmed by remember { mutableStateOf(false) }
 
+    var rangeMode by remember { mutableStateOf(false) }
+    var linkFrom by remember { mutableStateOf("") }
+    var linkTo by remember { mutableStateOf("") }
+    var resolvedFrom by remember { mutableStateOf<LinkInfo?>(null) }
+    var resolvedTo by remember { mutableStateOf<LinkInfo?>(null) }
+    var linkError by remember { mutableStateOf("") }
+    var linkBusy by remember { mutableStateOf(false) }
+
+    val ctx = LocalContext.current
+    val themeStore = remember { ThemeStore(ctx.applicationContext) }
+    var theme by remember { mutableStateOf(themeStore.load()) }
+    LaunchedEffect(theme) {
+        kotlinx.coroutines.delay(500)
+        themeStore.save(theme)
+    }
+    val updateTheme: ((ThemeSettings) -> ThemeSettings) -> Unit = { change -> theme = change(theme) }
+
     var progress by remember { mutableStateOf(AppRuntime.lastProgress) }
     var running by remember { mutableStateOf(AppRuntime.isCopying) }
     var paused by remember { mutableStateOf(AppRuntime.paused) }
@@ -418,6 +459,7 @@ private fun ArchiveApp(
     var savedConfig by remember { mutableStateOf(onLoadSavedTask()) }
     var savedTaskActive by remember { mutableStateOf(onHasActiveTask()) }
     var lastReport by remember { mutableStateOf(onLoadLastReport()) }
+    val snowActive = !(running && theme.pauseFxWhileCopying)
 
     val handleProgress: (CopyProgress) -> Unit = { value -> progress = value; status = value.status }
     val handleDone: (CopySummary) -> Unit = { summary ->
@@ -434,6 +476,101 @@ private fun ArchiveApp(
         status = error
         savedConfig = onLoadSavedTask()
         savedTaskActive = onHasActiveTask()
+    }
+
+
+    fun chooseSource(selected: ChatOption?, topicAfterLoad: Int) {
+        sourceChat = selected
+        sourceTopics = emptyList()
+        sourceTopicId = 0
+        sourceTopicsLoading = selected?.isForum == true
+        if (selected != null) {
+            onLoadTopics(selected, { values ->
+                if (sourceChat?.id == selected.id) {
+                    sourceTopics = values
+                    sourceTopicId = if (topicAfterLoad > 0 && values.any { it.id == topicAfterLoad }) topicAfterLoad else 0
+                    sourceTopicsLoading = false
+                }
+            }, { error ->
+                if (sourceChat?.id == selected.id) {
+                    sourceTopics = emptyList()
+                    sourceTopicsLoading = false
+                    status = "Темы источника не загружены: " + error
+                }
+            })
+        }
+    }
+
+    fun finishResolve(a: LinkInfo, b: LinkInfo?) {
+        val chat = chats.firstOrNull { it.id == a.chatId }
+        var err = ""
+        var topic = 0
+        if (chat == null) {
+            err = "Группа из ссылки не найдена среди твоих чатов. Ты в ней состоишь?"
+        } else if (b != null && b.chatId != a.chatId) {
+            err = "Ссылки ведут в разные группы"
+        } else if (sourceChat != null && sourceChat?.id != a.chatId) {
+            err = "Ссылка из другой группы, чем выбранный источник (" + sourceChat?.title + ")"
+        } else if (chat.isForum) {
+            topic = a.topicId ?: 1
+            val topicB = if (b != null) (b.topicId ?: 1) else topic
+            if (topic != topicB) {
+                err = "Ссылки из разных тем (#" + topic + " и #" + topicB + ")"
+            } else if (sourceChat?.id == a.chatId && sourceTopicId > 0 && sourceTopicId != topic) {
+                err = "Ссылка из темы #" + topic + ", а выбрана другая тема (#" + sourceTopicId +
+                    "). Выбери ту же тему или «Все темы»."
+            }
+        }
+        if (err.isNotEmpty()) {
+            linkError = err
+            linkBusy = false
+            return
+        }
+        var first = a
+        var last = b
+        if (last != null && last.messageId < first.messageId) {
+            first = last
+            last = a
+        }
+        if (sourceChat?.id != a.chatId) {
+            chooseSource(chat, topic)
+        } else if (topic > 0 && sourceTopicId != topic) {
+            sourceTopicId = topic
+        }
+        resolvedFrom = first
+        resolvedTo = last
+        linkError = ""
+        linkBusy = false
+    }
+
+    fun resolveLinks() {
+        linkError = ""
+        resolvedFrom = null
+        resolvedTo = null
+        if (linkFrom.isBlank()) {
+            linkError = "Вставь ссылку на первое сообщение"
+            return
+        }
+        linkBusy = true
+        onResolveLink(linkFrom, { a ->
+            if (linkTo.isBlank()) {
+                finishResolve(a, null)
+            } else {
+                onResolveLink(linkTo, { b -> finishResolve(a, b) }, { e ->
+                    linkBusy = false
+                    linkError = "Вторая ссылка: " + e
+                })
+            }
+        }, { e ->
+            linkBusy = false
+            linkError = "Первая ссылка: " + e
+        })
+    }
+
+    fun describeLink(info: LinkInfo): String {
+        val date = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(info.date * 1000L))
+        val topic = if (info.topicId != null) ", тема #" + info.topicId else ""
+        return "сообщение №" + (info.messageId shr 20) + " от " + date + topic
     }
 
     LaunchedEffect(Unit) {
@@ -479,10 +616,34 @@ private fun ArchiveApp(
         else -> "Вся группа"
     }
 
-    MaterialTheme(colorScheme = darkColorScheme()) {
+    val accentColor = Color(theme.accent)
+    val surfaceColor = Color(theme.surface)
+    val colorScheme = darkColorScheme(
+        primary = accentColor,
+        onPrimary = if (accentColor.luminance() > 0.5f) Color.Black else Color.White,
+        secondary = accentColor,
+        secondaryContainer = lerp(surfaceColor, accentColor, 0.35f),
+        onSecondaryContainer = Color.White,
+        background = Color(theme.bg1),
+        surface = surfaceColor,
+        surfaceVariant = lerp(surfaceColor, accentColor, 0.12f)
+    )
+    val bgBitmap by rememberBitmap(ctx, if (theme.bgMode == 2) theme.bgImage else "")
+    val spriteBitmapsAll by rememberBitmaps(ctx, if (theme.sprites.enabled) theme.spriteFiles else emptyList())
+    val spriteImages = remember(spriteBitmapsAll) { spriteBitmapsAll.filterNotNull() }
+    val avatarBitmap by rememberBitmap(ctx, if (theme.dialog.enabled) theme.dialog.avatarFile else "")
+
+    MaterialTheme(colorScheme = colorScheme) {
+      val cardColors = CardDefaults.elevatedCardColors(containerColor = surfaceColor.copy(alpha = theme.cardAlpha))
+      Box(Modifier.fillMaxSize()) {
+        AppBackground(theme, bgBitmap)
         Scaffold(
+            containerColor = Color.Transparent,
             topBar = {
-                TopAppBar(title = { Text("Telegram Migrator") })
+                TopAppBar(
+                    title = { Text("Telegram Migrator") },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+                )
             }
         ) { padding ->
             Column(
@@ -496,7 +657,7 @@ private fun ArchiveApp(
                 Text("Статус: " + status, style = MaterialTheme.typography.titleMedium)
 
                 if (connected) {
-                    ElevatedCard {
+                    ElevatedCard(colors = cardColors) {
                         Column(
                             Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -546,7 +707,7 @@ private fun ArchiveApp(
                         }
                     }
                 } else {
-                    ElevatedCard {
+                    ElevatedCard(colors = cardColors) {
                         Column(
                             Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -656,7 +817,7 @@ private fun ArchiveApp(
                     }
                 }
 
-                ElevatedCard {
+                ElevatedCard(colors = cardColors) {
                     Column(
                         Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -691,7 +852,7 @@ private fun ArchiveApp(
                     }
                 }
 
-                ElevatedCard {
+                ElevatedCard(colors = cardColors) {
                     Column(
                         Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -724,7 +885,7 @@ private fun ArchiveApp(
                     }
                 }
 
-                ElevatedCard {
+                ElevatedCard(colors = cardColors) {
                     Column(
                         Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -739,23 +900,76 @@ private fun ArchiveApp(
                         SettingToggle("Стикеры и GIF", copyStickers) { copyStickers = it }
                         SettingToggle("Остальные типы", copyOther) { copyOther = it }
                         HorizontalDivider()
-                        Text("Диапазон дат (необязательно)", style = MaterialTheme.typography.titleMedium)
-                        OutlinedTextField(
-                            value = dateFrom,
-                            onValueChange = { dateFrom = it },
-                            label = { Text("С даты: ГГГГ-ММ-ДД") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = dateTo,
-                            onValueChange = { dateTo = it },
-                            label = { Text("По дату включительно: ГГГГ-ММ-ДД") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        Text("Диапазон копирования", style = MaterialTheme.typography.titleMedium)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                "По датам",
+                                color = if (!rangeMode) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                            Switch(checked = rangeMode, onCheckedChange = { rangeMode = it }, enabled = !running)
+                            Text(
+                                "По сообщениям (ссылки)",
+                                color = if (rangeMode) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                        if (!rangeMode) {
+                            OutlinedTextField(
+                                value = dateFrom,
+                                onValueChange = { dateFrom = it },
+                                label = { Text("С даты: ГГГГ-ММ-ДД") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = dateTo,
+                                onValueChange = { dateTo = it },
+                                label = { Text("По дату включительно: ГГГГ-ММ-ДД") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            OutlinedTextField(
+                                value = linkFrom,
+                                onValueChange = { linkFrom = it; resolvedFrom = null; resolvedTo = null },
+                                label = { Text("Ссылка на ПЕРВОЕ сообщение") },
+                                singleLine = true,
+                                enabled = !running,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = linkTo,
+                                onValueChange = { linkTo = it; resolvedFrom = null; resolvedTo = null },
+                                label = { Text("Ссылка на ПОСЛЕДНЕЕ (пусто = до конца чата)") },
+                                singleLine = true,
+                                enabled = !running,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = { resolveLinks() },
+                                enabled = connected && !running && !linkBusy && linkFrom.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text(if (linkBusy) "Проверка…" else "Проверить ссылки") }
+                            if (linkError.isNotBlank()) {
+                                Text(linkError, color = MaterialTheme.colorScheme.error)
+                            }
+                            resolvedFrom?.let { Text("С: " + describeLink(it)) }
+                            if (resolvedFrom != null) {
+                                val last = resolvedTo
+                                Text(if (last != null) "По: " + describeLink(last) else "По: до конца чата")
+                            }
+                            Text(
+                                "Копируются все сообщения от первого до последнего включительно, только из темы, на которую указывает ссылка. " +
+                                    "Чат и тема источника подставятся сами. Если выбрана другая тема, будет ошибка.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
                     }
                 }
 
-                ElevatedCard {
+                ElevatedCard(colors = cardColors) {
                     Column(
                         Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -813,7 +1027,7 @@ private fun ArchiveApp(
                     }
                 }
 
-                ElevatedCard {
+                ElevatedCard(colors = cardColors) {
                     Column(
                         Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -828,8 +1042,19 @@ private fun ArchiveApp(
                             onClick = {
                                 val source = sourceChat
                                 val destination = destinationChat
+                                val from = resolvedFrom
+                                val rangeProblem = when {
+                                    !rangeMode -> ""
+                                    from == null -> "Проверь ссылки: нажми «Проверить ссылки»"
+                                    source != null && from.chatId != source.id -> "Ссылки не относятся к выбранному источнику. Проверь их заново"
+                                    source?.isForum == true && sourceTopicId != (from.topicId ?: 1) ->
+                                        "Выбранная тема не совпадает с темой из ссылки. Проверь ссылки заново"
+                                    else -> ""
+                                }
                                 if (source == null || destination == null) {
                                     status = "Выбери источник и назначение"
+                                } else if (rangeProblem.isNotEmpty()) {
+                                    status = rangeProblem
                                 } else {
                                     val topicIds = if (source.isForum && sourceTopicId == 0) {
                                         sourceTopics.map { it.id }
@@ -849,8 +1074,8 @@ private fun ArchiveApp(
                                         destinationChatTitle = destination.title,
                                         destinationTopicId = if (destination.isForum) destinationTopicId else 0,
                                         destinationTopicTitle = destinationLabel,
-                                        dateFrom = dateFrom.trim(),
-                                        dateTo = dateTo.trim(),
+                                        dateFrom = if (rangeMode) "" else dateFrom.trim(),
+                                        dateTo = if (rangeMode) "" else dateTo.trim(),
                                         copyText = copyText,
                                         copyPhotos = copyPhotos,
                                         copyVideos = copyVideos,
@@ -864,7 +1089,9 @@ private fun ArchiveApp(
                                         batchSize = batchSize.roundToInt(),
                                         delaySeconds = delaySeconds.roundToInt(),
                                         burstLimit = burstLimit.roundToInt(),
-                                        cooldownSeconds = cooldownSeconds.roundToInt()
+                                        cooldownSeconds = cooldownSeconds.roundToInt(),
+                                        rangeFromId = if (rangeMode) (resolvedFrom?.messageId ?: 0L) else 0L,
+                                        rangeToId = if (rangeMode) (resolvedTo?.messageId ?: 0L) else 0L
                                     )
                                     progress = null
                                     running = true
@@ -879,7 +1106,7 @@ private fun ArchiveApp(
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = connected && !running && permissionConfirmed &&
+                            enabled = connected && !running && permissionConfirmed && (!rangeMode || resolvedFrom != null) &&
                                 sourceChat?.let { !it.isForum || (sourceTopics.isNotEmpty() && !sourceTopicsLoading) } == true &&
                                 destinationChat?.let { !it.isForum || (destinationTopics.isNotEmpty() && destinationTopicId > 0 && !destinationTopicsLoading) } == true
                         ) {
@@ -921,7 +1148,7 @@ private fun ArchiveApp(
                         if (!running && lastReport != null) {
                             val report = lastReport!!
                             val durationSeconds = ((report.finishedAtMillis - report.startedAtMillis).coerceAtLeast(0L) / 1000L)
-                            ElevatedCard {
+                            ElevatedCard(colors = cardColors) {
                                 Column(
                                     Modifier.padding(14.dp),
                                     verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -979,12 +1206,23 @@ private fun ArchiveApp(
                     }
                 }
 
+                AppearanceCard(theme = theme, cardColors = cardColors, onUpdate = updateTheme)
+
                 Text(
                     "Приложение копирует только историю, доступную этому аккаунту. Оно не обходит ограничения доступа Telegram. При FLOOD_WAIT отправка приостанавливается на срок, заданный сервером.",
                     style = MaterialTheme.typography.bodySmall
                 )
             }
         }
+        ParticleLayer(theme.snow, null, snowActive)
+        ParticleLayer(theme.sprites, spriteImages, snowActive)
+        DialogOverlay(
+            theme.dialog, avatarBitmap, accentColor, surfaceColor,
+            Modifier
+                .align(if (theme.dialog.atTop) Alignment.TopCenter else Alignment.BottomCenter)
+                .systemBarsPadding()
+        )
+      }
 
         if (showSourceChats) {
             ChoiceDialog(
@@ -992,26 +1230,9 @@ private fun ArchiveApp(
                 options = chats.map { it.id to it.displayTitle },
                 onChoose = { id ->
                     showSourceChats = false
-                    val selected = chats.firstOrNull { it.id == id }
-                    sourceChat = selected
-                    sourceTopics = emptyList()
-                    sourceTopicId = 0
-                    sourceTopicsLoading = selected?.isForum == true
-                    if (selected != null) {
-                        onLoadTopics(selected, { values ->
-                            if (sourceChat?.id == selected.id) {
-                                sourceTopics = values
-                                sourceTopicId = 0
-                                sourceTopicsLoading = false
-                            }
-                        }, { error ->
-                            if (sourceChat?.id == selected.id) {
-                                sourceTopics = emptyList()
-                                sourceTopicsLoading = false
-                                status = "Темы источника не загружены: " + error
-                            }
-                        })
-                    }
+                    resolvedFrom = null
+                    resolvedTo = null
+                    chooseSource(chats.firstOrNull { it.id == id }, 0)
                 },
                 onDismiss = { showSourceChats = false }
             )
@@ -1057,6 +1278,8 @@ private fun ArchiveApp(
                 options = options,
                 onChoose = { id ->
                     sourceTopicId = id.toInt()
+                    resolvedFrom = null
+                    resolvedTo = null
                     showSourceTopics = false
                 },
                 onDismiss = { showSourceTopics = false }

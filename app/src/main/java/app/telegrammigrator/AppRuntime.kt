@@ -34,3 +34,6 @@ internal object AppRuntime {
 
     val isCopying: Boolean get() = job?.isActive == true
 }
+
+/** A resolved t.me message link. [topicId] is null when the link carries no topic. */
+internal data class LinkInfo(val chatId: Long, val topicId: Int?, val messageId: Long, val date: Int)

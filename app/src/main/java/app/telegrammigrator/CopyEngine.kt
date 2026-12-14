@@ -53,7 +53,9 @@ internal data class CopyConfig(
     val batchSize: Int,
     val delaySeconds: Int,
     val burstLimit: Int,
-    val cooldownSeconds: Int
+    val cooldownSeconds: Int,
+    val rangeFromId: Long = 0L,
+    val rangeToId: Long = 0L
 ) {
     fun toJson(): String {
         val ids = JSONArray()
@@ -85,6 +87,8 @@ internal data class CopyConfig(
             .put("delaySeconds", delaySeconds)
             .put("burstLimit", burstLimit)
             .put("cooldownSeconds", cooldownSeconds)
+            .put("rangeFromId", rangeFromId)
+            .put("rangeToId", rangeToId)
             .toString()
     }
 
@@ -118,7 +122,9 @@ internal data class CopyConfig(
                 batchSize = j.optInt("batchSize", 50).coerceIn(1, 100),
                 delaySeconds = j.optInt("delaySeconds", 1).coerceIn(0, 60),
                 burstLimit = j.optInt("burstLimit", 200).coerceIn(0, 5000),
-                cooldownSeconds = j.optInt("cooldownSeconds", 60).coerceIn(0, 3600)
+                cooldownSeconds = j.optInt("cooldownSeconds", 60).coerceIn(0, 3600),
+                rangeFromId = j.optLong("rangeFromId", 0L),
+                rangeToId = j.optLong("rangeToId", 0L)
             )
         } catch (_: Exception) {
             null
@@ -563,12 +569,15 @@ internal class CopyEngine(
         }
         require(topicIds.isNotEmpty()) { "Не загружен список тем исходной супергруппы" }
 
+        val rangeFrom = config.rangeFromId
+        val rangeTo = config.rangeToId
         val found = ArrayList<MessageRef>()
         val taken = HashSet<Long>()
         var scanned = 0
 
         for (topicId in topicIds) {
-            var cursor = 0L
+            // With an upper bound start right at it (inclusive); history is read newest-first.
+            var cursor = if (rangeTo > 0L) rangeTo else 0L
             var emptyPages = 0
             val visited = HashSet<Long>()
             while (true) {
@@ -612,6 +621,8 @@ internal class CopyEngine(
                         message.id >= lastCopiedId
                     }
                     if (alreadyPassed || !taken.add(message.id)) continue
+                    if (rangeFrom > 0L && message.id < rangeFrom) continue
+                    if (rangeTo > 0L && message.id > rangeTo) continue
                     if (fromDate != null && message.date.toLong() < fromDate) continue
                     if (toDateExclusive != null && message.date.toLong() >= toDateExclusive) continue
                     if (!isSelectedContent(message.content, config)) continue
@@ -628,6 +639,8 @@ internal class CopyEngine(
 
                 val minId = messages.minOf { it.id }
                 if (minId <= 1L) break
+                // Reached the first message of the requested range: everything older is out of range.
+                if (rangeFrom > 0L && minId <= rangeFrom) break
                 // History is newest-first: once we reach what was already copied, stop early.
                 if (config.preserveMessageOrder && lastCopiedId > 0L && minId <= lastCopiedId) break
                 // Older than the requested date range: nothing more to find.
@@ -986,6 +999,9 @@ internal class CopyEngine(
         require(config.batchSize in 1..100) { "Размер пачки должен быть от 1 до 100" }
         require(config.delaySeconds in 0..60) { "Пауза между пачками должна быть от 0 до 60 секунд" }
         require(config.burstLimit in 0..5000) { "Лимит серии должен быть от 0 до 5000" }
+        if (config.rangeFromId > 0L && config.rangeToId > 0L) {
+            require(config.rangeFromId <= config.rangeToId) { "Первое сообщение диапазона новее последнего" }
+        }
         require(config.cooldownSeconds in 0..3600) { "Охлаждение должно быть от 0 до 3600 секунд" }
         require(
             config.copyText || config.copyPhotos || config.copyVideos || config.copyDocuments ||
