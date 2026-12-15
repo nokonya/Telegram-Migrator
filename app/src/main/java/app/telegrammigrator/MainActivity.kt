@@ -8,6 +8,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -616,17 +623,147 @@ private fun ArchiveApp(
         else -> "Вся группа"
     }
 
+    var screen by remember { mutableIntStateOf(0) }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val uiScope = rememberCoroutineScope()
+    var showCopyScreen by remember { mutableStateOf(AppRuntime.isCopying) }
+    var showConfirm by remember { mutableStateOf(false) }
+    var showStopConfirm by remember { mutableStateOf(false) }
+    var tuneOpen by remember { mutableStateOf(false) }
+
+    fun selectedTypes(): String = listOfNotNull(
+        if (copyText) "текст" else null,
+        if (copyPhotos) "фото" else null,
+        if (copyVideos) "видео" else null,
+        if (copyDocuments) "файлы" else null,
+        if (copyAudio) "аудио" else null,
+        if (copyStickers) "стикеры/GIF" else null,
+        if (copyOther) "прочее" else null
+    ).joinToString(", ").ifBlank { "ничего не выбрано" }
+
+    fun buildConfig(): CopyConfig? {
+        val source = sourceChat
+        val destination = destinationChat
+        if (source == null || destination == null) {
+            status = "Выбери источник и назначение"
+            return null
+        }
+        val from = resolvedFrom
+        val rangeProblem = when {
+            !rangeMode -> ""
+            from == null -> "Проверь ссылки: нажми «Проверить ссылки»"
+            from.chatId != source.id -> "Ссылки не относятся к выбранному источнику. Проверь их заново"
+            source.isForum && sourceTopicId != (from.topicId ?: 1) ->
+                "Выбранная тема не совпадает с темой из ссылки. Проверь ссылки заново"
+            else -> ""
+        }
+        if (rangeProblem.isNotEmpty()) {
+            status = rangeProblem
+            return null
+        }
+        val topicIds = if (source.isForum && sourceTopicId == 0) {
+            sourceTopics.map { it.id }
+        } else if (source.isForum && sourceTopicId > 0) {
+            listOf(sourceTopicId)
+        } else {
+            emptyList()
+        }
+        return CopyConfig(
+            sourceChatId = source.id,
+            sourceChatTitle = source.title,
+            sourceIsForum = source.isForum,
+            sourceTopicId = sourceTopicId,
+            sourceTopicIds = topicIds,
+            sourceTopicTitle = sourceLabel,
+            destinationChatId = destination.id,
+            destinationChatTitle = destination.title,
+            destinationTopicId = if (destination.isForum) destinationTopicId else 0,
+            destinationTopicTitle = destinationLabel,
+            dateFrom = if (rangeMode) "" else dateFrom.trim(),
+            dateTo = if (rangeMode) "" else dateTo.trim(),
+            copyText = copyText,
+            copyPhotos = copyPhotos,
+            copyVideos = copyVideos,
+            copyDocuments = copyDocuments,
+            copyAudio = copyAudio,
+            copyStickers = copyStickers,
+            copyOther = copyOther,
+            removeCaptions = removeCaptions,
+            preserveMessageOrder = preserveMessageOrder,
+            disableNotifications = disableNotifications,
+            batchSize = batchSize.roundToInt(),
+            delaySeconds = delaySeconds.roundToInt(),
+            burstLimit = burstLimit.roundToInt(),
+            cooldownSeconds = cooldownSeconds.roundToInt(),
+            rangeFromId = if (rangeMode) (resolvedFrom?.messageId ?: 0L) else 0L,
+            rangeToId = if (rangeMode) (resolvedTo?.messageId ?: 0L) else 0L
+        )
+    }
+
+    fun beginCopy() {
+        val config = buildConfig() ?: return
+        progress = null
+        running = true
+        paused = false
+        savedConfig = config
+        savedTaskActive = true
+        showCopyScreen = true
+        status = "Подготовка копирования…"
+        onStartCopy(config, true, false, handleProgress, handleDone, handleError)
+    }
+
+    fun confirmSummary(): String {
+        val src = (sourceChat?.title ?: "?") + (if (sourceChat?.isForum == true) " · " + sourceLabel else "")
+        val dst = (destinationChat?.title ?: "?") + (if (destinationChat?.isForum == true) " · " + destinationLabel else "")
+        val range = if (rangeMode) {
+            "по ссылкам" + (if (resolvedTo == null) " (до конца чата)" else "")
+        } else if (dateFrom.isBlank() && dateTo.isBlank()) {
+            "вся история"
+        } else {
+            "даты " + dateFrom.ifBlank { "…" } + " — " + dateTo.ifBlank { "…" }
+        }
+        val burst = if (burstLimit.roundToInt() == 0) "без лимита" else burstLimit.roundToInt().toString()
+        return "Откуда: " + src + "\nКуда: " + dst + "\nДиапазон: " + range +
+            "\nТипы: " + selectedTypes() +
+            "\nСерия: " + burst + ", охлаждение " + cooldownSeconds.roundToInt() + " сек."
+    }
+
+    val startHint = when {
+        !connected -> "Подключи аккаунт: меню слева → «Аккаунт»"
+        running -> "Копирование уже идёт"
+        sourceChat == null || destinationChat == null -> "Выбери источник и назначение"
+        sourceChat?.isForum == true && (sourceTopics.isEmpty() || sourceTopicsLoading) -> "Загружаю темы источника…"
+        destinationChat?.isForum == true &&
+            (destinationTopics.isEmpty() || destinationTopicId == 0 || destinationTopicsLoading) -> "Загружаю темы назначения…"
+        rangeMode && resolvedFrom == null -> "Проверь ссылки диапазона"
+        else -> ""
+    }
+
+    val routeHint = when {
+        sourceChat?.isForum == true && destinationChat?.isForum == true ->
+            "«Все темы» берёт сообщения из всех разделов. Всё попадёт в одну тему назначения."
+        sourceChat?.isForum == true -> "«Все темы» берёт сообщения из всех разделов источника."
+        destinationChat?.isForum == true -> "Всё попадёт в одну выбранную тему назначения."
+        destinationChat?.isChannel == true -> "В канал можно публиковать только с правами администратора."
+        else -> ""
+    }
+
     val accentColor = Color(theme.accent)
+    val textColor = Color(theme.textColor)
     val surfaceColor = Color(theme.surface)
     val colorScheme = darkColorScheme(
         primary = accentColor,
         onPrimary = if (accentColor.luminance() > 0.5f) Color.Black else Color.White,
         secondary = accentColor,
         secondaryContainer = lerp(surfaceColor, accentColor, 0.35f),
-        onSecondaryContainer = Color.White,
+        onSecondaryContainer = textColor,
         background = Color(theme.bg1),
+        onBackground = textColor,
         surface = surfaceColor,
-        surfaceVariant = lerp(surfaceColor, accentColor, 0.12f)
+        onSurface = textColor,
+        surfaceVariant = lerp(surfaceColor, accentColor, 0.12f),
+        onSurfaceVariant = textColor.copy(alpha = 0.8f),
+        outline = textColor.copy(alpha = 0.5f)
     )
     val bgBitmap by rememberBitmap(ctx, if (theme.bgMode == 2) theme.bgImage else "")
     val spriteBitmapsAll by rememberBitmaps(ctx, if (theme.sprites.enabled) theme.spriteFiles else emptyList())
@@ -634,28 +771,135 @@ private fun ArchiveApp(
     val avatarBitmap by rememberBitmap(ctx, if (theme.dialog.enabled) theme.dialog.avatarFile else "")
 
     MaterialTheme(colorScheme = colorScheme) {
-      val cardColors = CardDefaults.elevatedCardColors(containerColor = surfaceColor.copy(alpha = theme.cardAlpha))
-      Box(Modifier.fillMaxSize()) {
-        AppBackground(theme, bgBitmap)
-        Scaffold(
-            containerColor = Color.Transparent,
-            topBar = {
-                TopAppBar(
-                    title = { Text("Telegram Migrator") },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
-                )
-            }
-        ) { padding ->
-            Column(
-                Modifier
-                    .padding(padding)
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("Статус: " + status, style = MaterialTheme.typography.titleMedium)
+      val cardColors = CardDefaults.elevatedCardColors(
+          containerColor = surfaceColor.copy(alpha = theme.cardAlpha),
+          contentColor = textColor
+      )
+      val fxOn = snowActive && !showCopyScreen
+      val screenTitle = when (screen) { 1 -> "Аккаунт"; 2 -> "Оформление"; else -> "Копирование" }
 
+      BackHandler(enabled = screen != 0 && !showCopyScreen) { screen = 0 }
+
+      CompositionLocalProvider(LocalContentColor provides textColor) {
+      ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = !showCopyScreen,
+        drawerContent = {
+            ModalDrawerSheet(drawerContainerColor = surfaceColor.copy(alpha = 0.97f)) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp)) {
+                    Text(
+                        "Telegram Migrator",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 12.dp)
+                    )
+                    Text(
+                        if (connected) "● Аккаунт подключён" else "○ Аккаунт не подключён",
+                        color = if (connected) accentColor else textColor.copy(alpha = 0.6f),
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
+                    )
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    NavigationDrawerItem(
+                        label = { Text("Копирование") },
+                        selected = screen == 0,
+                        onClick = { screen = 0; uiScope.launch { drawerState.close() } },
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Аккаунт") },
+                        selected = screen == 1,
+                        onClick = { screen = 1; uiScope.launch { drawerState.close() } },
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Оформление") },
+                        selected = screen == 2,
+                        onClick = { screen = 2; uiScope.launch { drawerState.close() } },
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Последний отчёт") },
+                        selected = false,
+                        onClick = {
+                            uiScope.launch { drawerState.close() }
+                            if (lastReport != null || running) showCopyScreen = true else status = "Отчётов пока нет"
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                    Text(
+                        "Версия " + BuildInfo.VERSION,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = textColor.copy(alpha = 0.5f),
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp)
+                    )
+                }
+            }
+        }
+      ) {
+        Box(Modifier.fillMaxSize()) {
+            AppBackground(theme, bgBitmap)
+            // Effects live BEHIND the interface.
+            ParticleLayer(theme.snow, null, fxOn)
+            ParticleLayer(theme.sprites, spriteImages, fxOn)
+
+            Scaffold(
+                containerColor = Color.Transparent,
+                contentColor = textColor,
+                topBar = {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        MenuButton(surfaceColor.copy(alpha = 0.9f), textColor) {
+                            uiScope.launch { drawerState.open() }
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(screenTitle, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text(
+                                status,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = textColor.copy(alpha = 0.75f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                },
+                bottomBar = {
+                    if (screen == 0) {
+                        Surface(color = Color(theme.bg1).copy(alpha = 0.94f)) {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (startHint.isNotEmpty()) {
+                                    Text(startHint, style = MaterialTheme.typography.bodySmall, color = textColor.copy(alpha = 0.75f))
+                                }
+                                Button(
+                                    onClick = { permissionConfirmed = false; showConfirm = true },
+                                    enabled = startHint.isEmpty(),
+                                    modifier = Modifier.fillMaxWidth().height(52.dp)
+                                ) { Text("Начать копирование", style = MaterialTheme.typography.titleMedium) }
+                            }
+                        }
+                    }
+                }
+            ) { padding ->
+                Column(
+                    Modifier
+                        .padding(padding)
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (screen == 1) {
                 if (connected) {
                     ElevatedCard(colors = cardColors) {
                         Column(
@@ -749,6 +993,7 @@ private fun ArchiveApp(
                                             status = value
                                             connected = value == "Аккаунт подключён"
                                             if (connected) {
+                                                screen = 0
                                                 authFeedback = "Вход выполнен успешно"
                                                 authFeedbackSuccess = true
                                                 phone = ""
@@ -816,314 +1061,305 @@ private fun ArchiveApp(
                         }
                     }
                 }
-
-                ElevatedCard(colors = cardColors) {
-                    Column(
-                        Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("Источник", style = MaterialTheme.typography.titleLarge)
-                        OutlinedButton(
-                            onClick = { showSourceChats = true },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = chats.isNotEmpty() && !running
-                        ) {
-                            Text(sourceChat?.displayTitle ?: "Выбрать исходный чат")
-                        }
-                        if (sourceChat != null) {
-                            OutlinedButton(
-                                onClick = { showSourceTopics = true },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = sourceChat?.isForum == true && !sourceTopicsLoading && !running
-                            ) {
-                                Text(if (sourceTopicsLoading) "Загрузка тем…" else sourceLabel)
-                            }
-                            if (sourceChat?.isForum == true) {
-                                Text(
-                                    "Выбор «Все темы» включает сообщения из всех загруженных разделов супергруппы.",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            } else if (sourceChat?.isChannel == true) {
-                                Text("Будут скопированы публикации выбранного канала, доступные этому аккаунту.", style = MaterialTheme.typography.bodySmall)
-                            } else {
-                                Text("Будет скопирована история выбранной группы.", style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-
-                ElevatedCard(colors = cardColors) {
-                    Column(
-                        Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("Назначение", style = MaterialTheme.typography.titleLarge)
-                        OutlinedButton(
-                            onClick = { showDestinationChats = true },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = chats.isNotEmpty() && !running
-                        ) {
-                            Text(destinationChat?.displayTitle ?: "Выбрать чат назначения")
-                        }
-                        if (destinationChat != null && destinationChat?.isForum == true) {
-                            OutlinedButton(
-                                onClick = { showDestinationTopics = true },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = destinationTopics.isNotEmpty() && !destinationTopicsLoading && !running
-                            ) {
-                                Text(if (destinationTopicsLoading) "Загрузка тем…" else destinationLabel)
-                            }
-                            Text(
-                                "Все выбранные сообщения будут помещены в одну указанную тему назначения.",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        } else if (destinationChat != null && destinationChat?.isChannel == true) {
-                            Text("Публикации будут добавляться в канал. Для этого аккаунту нужны права администратора на публикацию.", style = MaterialTheme.typography.bodySmall)
-                        } else if (destinationChat != null) {
-                            Text("Сообщения будут копироваться в основную историю группы.", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-
-                ElevatedCard(colors = cardColors) {
-                    Column(
-                        Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("Фильтры", style = MaterialTheme.typography.titleLarge)
-                        Text("Оставь включёнными только нужные типы сообщений.", style = MaterialTheme.typography.bodySmall)
-                        SettingToggle("Текст", copyText) { copyText = it }
-                        SettingToggle("Фото", copyPhotos) { copyPhotos = it }
-                        SettingToggle("Видео и видеосообщения", copyVideos) { copyVideos = it }
-                        SettingToggle("Документы и файлы", copyDocuments) { copyDocuments = it }
-                        SettingToggle("Музыка и голосовые", copyAudio) { copyAudio = it }
-                        SettingToggle("Стикеры и GIF", copyStickers) { copyStickers = it }
-                        SettingToggle("Остальные типы", copyOther) { copyOther = it }
-                        HorizontalDivider()
-                        Text("Диапазон копирования", style = MaterialTheme.typography.titleMedium)
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                "По датам",
-                                color = if (!rangeMode) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                            )
-                            Switch(checked = rangeMode, onCheckedChange = { rangeMode = it }, enabled = !running)
-                            Text(
-                                "По сообщениям (ссылки)",
-                                color = if (rangeMode) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                            )
-                        }
-                        if (!rangeMode) {
-                            OutlinedTextField(
-                                value = dateFrom,
-                                onValueChange = { dateFrom = it },
-                                label = { Text("С даты: ГГГГ-ММ-ДД") },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = dateTo,
-                                onValueChange = { dateTo = it },
-                                label = { Text("По дату включительно: ГГГГ-ММ-ДД") },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        } else {
-                            OutlinedTextField(
-                                value = linkFrom,
-                                onValueChange = { linkFrom = it; resolvedFrom = null; resolvedTo = null },
-                                label = { Text("Ссылка на ПЕРВОЕ сообщение") },
-                                singleLine = true,
-                                enabled = !running,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = linkTo,
-                                onValueChange = { linkTo = it; resolvedFrom = null; resolvedTo = null },
-                                label = { Text("Ссылка на ПОСЛЕДНЕЕ (пусто = до конца чата)") },
-                                singleLine = true,
-                                enabled = !running,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Button(
-                                onClick = { resolveLinks() },
-                                enabled = connected && !running && !linkBusy && linkFrom.isNotBlank(),
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text(if (linkBusy) "Проверка…" else "Проверить ссылки") }
-                            if (linkError.isNotBlank()) {
-                                Text(linkError, color = MaterialTheme.colorScheme.error)
-                            }
-                            resolvedFrom?.let { Text("С: " + describeLink(it)) }
-                            if (resolvedFrom != null) {
-                                val last = resolvedTo
-                                Text(if (last != null) "По: " + describeLink(last) else "По: до конца чата")
-                            }
-                            Text(
-                                "Копируются все сообщения от первого до последнего включительно, только из темы, на которую указывает ссылка. " +
-                                    "Чат и тема источника подставятся сами. Если выбрана другая тема, будет ошибка.",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    }
-                }
-
-                ElevatedCard(colors = cardColors) {
-                    Column(
-                        Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("Тонкая настройка", style = MaterialTheme.typography.titleLarge)
-                        Text("Размер пачки: " + batchSize.roundToInt())
-                        Slider(
-                            value = batchSize,
-                            onValueChange = { batchSize = it },
-                            valueRange = 1f..100f,
-                            steps = 98
-                        )
-                        Text("Пауза между пачками: " + delaySeconds.roundToInt() + " сек.")
-                        Slider(
-                            value = delaySeconds,
-                            onValueChange = { delaySeconds = it },
-                            valueRange = 0f..60f,
-                            steps = 59
-                        )
-                        Text(
-                            "Лимит серии: " + (if (burstLimit.roundToInt() == 0) "без лимита" else burstLimit.roundToInt().toString() + " сообщений")
-                        )
-                        Slider(
-                            value = burstLimit,
-                            onValueChange = { burstLimit = it },
-                            valueRange = 0f..1000f,
-                            steps = 99
-                        )
-                        Text("Охлаждение после серии: " + cooldownSeconds.roundToInt() + " сек.")
-                        Slider(
-                            value = cooldownSeconds,
-                            onValueChange = { cooldownSeconds = it },
-                            valueRange = 0f..600f,
-                            steps = 59
-                        )
-                        Text(
-                            "Приложение отправляет серию (по умолчанию 200 сообщений), ждёт подтверждения доставки от Telegram, " +
-                                "затем делает паузу. Если Telegram ограничивает частоту, серия автоматически уменьшается, " +
-                                "а при FLOOD_WAIT приложение ждёт указанное время и повторяет.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        SettingToggle("Сохранять порядок сообщений", preserveMessageOrder) {
-                            preserveMessageOrder = it
-                        }
-                        Text(
-                            "При включённой настройке сообщения отправляются от старых к новым.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        SettingToggle("Не уведомлять участников о каждой пачке", disableNotifications) {
-                            disableNotifications = it
-                        }
-                        SettingToggle("Удалять подписи к медиа при копировании", removeCaptions) {
-                            removeCaptions = it
-                        }
-                    }
-                }
-
-                ElevatedCard(colors = cardColors) {
-                    Column(
-                        Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("Запуск", style = MaterialTheme.typography.titleLarge)
-                        SettingToggle(
-                            "У меня есть разрешение на копирование сообщений из выбранной группы",
-                            permissionConfirmed
-                        ) { permissionConfirmed = it }
-
-                        Button(
-                            onClick = {
-                                val source = sourceChat
-                                val destination = destinationChat
-                                val from = resolvedFrom
-                                val rangeProblem = when {
-                                    !rangeMode -> ""
-                                    from == null -> "Проверь ссылки: нажми «Проверить ссылки»"
-                                    source != null && from.chatId != source.id -> "Ссылки не относятся к выбранному источнику. Проверь их заново"
-                                    source?.isForum == true && sourceTopicId != (from.topicId ?: 1) ->
-                                        "Выбранная тема не совпадает с темой из ссылки. Проверь ссылки заново"
-                                    else -> ""
+                    } else if (screen == 2) {
+                        AppearanceCard(theme = theme, cardColors = cardColors, onUpdate = updateTheme)
+                    } else {
+                        if (!connected) {
+                            ElevatedCard(colors = cardColors) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Сначала подключи аккаунт", style = MaterialTheme.typography.titleMedium)
+                                    Text("Вход в Telegram находится в меню слева (кнопка вверху) → «Аккаунт».", style = MaterialTheme.typography.bodySmall)
+                                    Button(onClick = { screen = 1 }, modifier = Modifier.fillMaxWidth()) { Text("Открыть вход") }
                                 }
-                                if (source == null || destination == null) {
-                                    status = "Выбери источник и назначение"
-                                } else if (rangeProblem.isNotEmpty()) {
-                                    status = rangeProblem
-                                } else {
-                                    val topicIds = if (source.isForum && sourceTopicId == 0) {
-                                        sourceTopics.map { it.id }
-                                    } else if (source.isForum && sourceTopicId > 0) {
-                                        listOf(sourceTopicId)
-                                    } else {
-                                        emptyList()
+                            }
+                        }
+
+                        if (!running && savedTaskActive && savedConfig != null) {
+                            ElevatedCard(colors = cardColors) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Есть незавершённая задача", style = MaterialTheme.typography.titleMedium)
+                                    Text(savedConfig!!.sourceChatTitle + " → " + savedConfig!!.destinationChatTitle)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { showResumeDialog = true },
+                                            enabled = connected,
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Продолжить") }
+                                        OutlinedButton(
+                                            onClick = {
+                                                onClearSavedTask()
+                                                savedConfig = null
+                                                savedTaskActive = false
+                                                status = "Сохранённая задача удалена"
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Сбросить") }
                                     }
-                                    val config = CopyConfig(
-                                        sourceChatId = source.id,
-                                        sourceChatTitle = source.title,
-                                        sourceIsForum = source.isForum,
-                                        sourceTopicId = sourceTopicId,
-                                        sourceTopicIds = topicIds,
-                                        sourceTopicTitle = sourceLabel,
-                                        destinationChatId = destination.id,
-                                        destinationChatTitle = destination.title,
-                                        destinationTopicId = if (destination.isForum) destinationTopicId else 0,
-                                        destinationTopicTitle = destinationLabel,
-                                        dateFrom = if (rangeMode) "" else dateFrom.trim(),
-                                        dateTo = if (rangeMode) "" else dateTo.trim(),
-                                        copyText = copyText,
-                                        copyPhotos = copyPhotos,
-                                        copyVideos = copyVideos,
-                                        copyDocuments = copyDocuments,
-                                        copyAudio = copyAudio,
-                                        copyStickers = copyStickers,
-                                        copyOther = copyOther,
-                                        removeCaptions = removeCaptions,
-                                        preserveMessageOrder = preserveMessageOrder,
-                                        disableNotifications = disableNotifications,
-                                        batchSize = batchSize.roundToInt(),
-                                        delaySeconds = delaySeconds.roundToInt(),
-                                        burstLimit = burstLimit.roundToInt(),
-                                        cooldownSeconds = cooldownSeconds.roundToInt(),
-                                        rangeFromId = if (rangeMode) (resolvedFrom?.messageId ?: 0L) else 0L,
-                                        rangeToId = if (rangeMode) (resolvedTo?.messageId ?: 0L) else 0L
-                                    )
-                                    progress = null
-                                    running = true
-                                    paused = false
-                                    savedConfig = config
-                                    savedTaskActive = true
-                                    status = "Подготовка копирования…"
-                                    onStartCopy(
-                                        config, true, false,
-                                        handleProgress, handleDone, handleError
-                                    )
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = connected && !running && permissionConfirmed && (!rangeMode || resolvedFrom != null) &&
-                                sourceChat?.let { !it.isForum || (sourceTopics.isNotEmpty() && !sourceTopicsLoading) } == true &&
-                                destinationChat?.let { !it.isForum || (destinationTopics.isNotEmpty() && destinationTopicId > 0 && !destinationTopicsLoading) } == true
-                        ) {
-                            Text("Начать копирование")
+                            }
                         }
 
+                        ElevatedCard(colors = cardColors) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Маршрут", style = MaterialTheme.typography.titleMedium)
+                                PickerField(
+                                    "ОТКУДА",
+                                    sourceChat?.displayTitle ?: "Выбрать исходный чат",
+                                    chats.isNotEmpty() && !running
+                                ) { showSourceChats = true }
+                                if (sourceChat?.isForum == true) {
+                                    PickerField(
+                                        "ТЕМА ИСТОЧНИКА",
+                                        if (sourceTopicsLoading) "Загрузка тем…" else sourceLabel,
+                                        !sourceTopicsLoading && !running
+                                    ) { showSourceTopics = true }
+                                }
+                                Text(
+                                    "↓",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                PickerField(
+                                    "КУДА",
+                                    destinationChat?.displayTitle ?: "Выбрать чат назначения",
+                                    chats.isNotEmpty() && !running
+                                ) { showDestinationChats = true }
+                                if (destinationChat?.isForum == true) {
+                                    PickerField(
+                                        "ТЕМА НАЗНАЧЕНИЯ",
+                                        if (destinationTopicsLoading) "Загрузка тем…" else destinationLabel,
+                                        destinationTopics.isNotEmpty() && !destinationTopicsLoading && !running
+                                    ) { showDestinationTopics = true }
+                                }
+                                if (routeHint.isNotEmpty()) {
+                                    Text(routeHint, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+
+                        ElevatedCard(colors = cardColors) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Что копировать", style = MaterialTheme.typography.titleMedium)
+                                ChipFlow(
+                                    listOf(
+                                        Triple("Текст", copyText, { v: Boolean -> copyText = v }),
+                                        Triple("Фото", copyPhotos, { v: Boolean -> copyPhotos = v }),
+                                        Triple("Видео", copyVideos, { v: Boolean -> copyVideos = v }),
+                                        Triple("Файлы", copyDocuments, { v: Boolean -> copyDocuments = v }),
+                                        Triple("Аудио и голосовые", copyAudio, { v: Boolean -> copyAudio = v }),
+                                        Triple("Стикеры и GIF", copyStickers, { v: Boolean -> copyStickers = v }),
+                                        Triple("Прочее", copyOther, { v: Boolean -> copyOther = v })
+                                    ),
+                                    enabled = !running
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = {
+                                        copyText = true; copyPhotos = true; copyVideos = true; copyDocuments = true
+                                        copyAudio = true; copyStickers = true; copyOther = true
+                                    }, enabled = !running) { Text("Всё") }
+                                    TextButton(onClick = {
+                                        copyText = false; copyPhotos = true; copyVideos = true; copyDocuments = true
+                                        copyAudio = true; copyStickers = true; copyOther = false
+                                    }, enabled = !running) { Text("Только медиа") }
+                                    TextButton(onClick = {
+                                        copyText = false; copyPhotos = false; copyVideos = true; copyDocuments = false
+                                        copyAudio = false; copyStickers = false; copyOther = false
+                                    }, enabled = !running) { Text("Только видео") }
+                                }
+                                HorizontalDivider()
+                                Text("Диапазон", style = MaterialTheme.typography.titleMedium)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        "По датам",
+                                        color = if (!rangeMode) MaterialTheme.colorScheme.primary
+                                        else textColor.copy(alpha = 0.6f)
+                                    )
+                                    Switch(checked = rangeMode, onCheckedChange = { rangeMode = it }, enabled = !running)
+                                    Text(
+                                        "По сообщениям (ссылки)",
+                                        color = if (rangeMode) MaterialTheme.colorScheme.primary
+                                        else textColor.copy(alpha = 0.6f)
+                                    )
+                                }
+                                if (!rangeMode) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = dateFrom,
+                                            onValueChange = { dateFrom = it },
+                                            label = { Text("С даты") },
+                                            placeholder = { Text("ГГГГ-ММ-ДД") },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = dateTo,
+                                            onValueChange = { dateTo = it },
+                                            label = { Text("По дату") },
+                                            placeholder = { Text("ГГГГ-ММ-ДД") },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Text("Пусто = вся история. Конечная дата включается.", style = MaterialTheme.typography.bodySmall)
+                                } else {
+                                    OutlinedTextField(
+                                        value = linkFrom,
+                                        onValueChange = { linkFrom = it; resolvedFrom = null; resolvedTo = null },
+                                        label = { Text("Ссылка на ПЕРВОЕ сообщение") },
+                                        singleLine = true,
+                                        enabled = !running,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = linkTo,
+                                        onValueChange = { linkTo = it; resolvedFrom = null; resolvedTo = null },
+                                        label = { Text("Ссылка на ПОСЛЕДНЕЕ (пусто = до конца)") },
+                                        singleLine = true,
+                                        enabled = !running,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Button(
+                                        onClick = { resolveLinks() },
+                                        enabled = connected && !running && !linkBusy && linkFrom.isNotBlank(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text(if (linkBusy) "Проверка…" else "Проверить ссылки") }
+                                    if (linkError.isNotBlank()) {
+                                        Text(linkError, color = MaterialTheme.colorScheme.error)
+                                    }
+                                    resolvedFrom?.let { Text("С: " + describeLink(it)) }
+                                    if (resolvedFrom != null) {
+                                        val last = resolvedTo
+                                        Text(if (last != null) "По: " + describeLink(last) else "По: до конца чата")
+                                    }
+                                    Text(
+                                        "Границы включаются. Копируется только тема из ссылки; чат и тема подставятся сами.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        }
+
+                        ElevatedCard(colors = cardColors) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    Modifier.fillMaxWidth().clickable { tuneOpen = !tuneOpen },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Скорость и параметры", style = MaterialTheme.typography.titleMedium)
+                                        if (!tuneOpen) {
+                                            Text(
+                                                "Пачка " + batchSize.roundToInt() +
+                                                    " · серия " + (if (burstLimit.roundToInt() == 0) "∞" else burstLimit.roundToInt().toString()) +
+                                                    " · охлаждение " + cooldownSeconds.roundToInt() + " с",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    }
+                                    Text(if (tuneOpen) "▲" else "▼", style = MaterialTheme.typography.titleMedium)
+                                }
+                                if (tuneOpen) {
+                                    Text("Размер пачки: " + batchSize.roundToInt())
+                                    Slider(value = batchSize, onValueChange = { batchSize = it }, valueRange = 1f..100f, steps = 98)
+                                    Text("Пауза между пачками: " + delaySeconds.roundToInt() + " сек.")
+                                    Slider(value = delaySeconds, onValueChange = { delaySeconds = it }, valueRange = 0f..60f, steps = 59)
+                                    Text(
+                                        "Лимит серии: " + (if (burstLimit.roundToInt() == 0) "без лимита" else burstLimit.roundToInt().toString() + " сообщений")
+                                    )
+                                    Slider(value = burstLimit, onValueChange = { burstLimit = it }, valueRange = 0f..1000f, steps = 99)
+                                    Text("Охлаждение после серии: " + cooldownSeconds.roundToInt() + " сек.")
+                                    Slider(value = cooldownSeconds, onValueChange = { cooldownSeconds = it }, valueRange = 0f..600f, steps = 59)
+                                    Text(
+                                        "Приложение отправляет серию, ждёт подтверждения доставки от Telegram и делает паузу. " +
+                                            "При ограничениях Telegram серия сама уменьшается, а при FLOOD_WAIT приложение ждёт и повторяет.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    SettingToggle("Сохранять порядок (от старых к новым)", preserveMessageOrder) { preserveMessageOrder = it }
+                                    SettingToggle("Не уведомлять участников", disableNotifications) { disableNotifications = it }
+                                    SettingToggle("Удалять подписи к медиа", removeCaptions) { removeCaptions = it }
+                                }
+                            }
+                        }
+
+                        Text(
+                            "Приложение копирует только историю, доступную этому аккаунту, и не обходит ограничения Telegram. При FLOOD_WAIT отправка приостанавливается на срок, заданный сервером.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = textColor.copy(alpha = 0.65f)
+                        )
+                    }
+                }
+            }
+
+            if (!showCopyScreen) {
+                DialogOverlay(
+                    theme.dialog, avatarBitmap, accentColor, surfaceColor,
+                    Modifier
+                        .align(if (theme.dialog.atTop) Alignment.TopCenter else Alignment.BottomCenter)
+                        .systemBarsPadding()
+                )
+            }
+
+            if (showCopyScreen) {
+                BackHandler(enabled = true) { if (!running) showCopyScreen = false }
+                val p = progress
+                val copied = p?.copied ?: 0
+                val skipped = p?.skipped ?: 0
+                val eligible = p?.eligible ?: 0
+                Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
+                    AppBackground(theme, bgBitmap)
+                    ParticleLayer(theme.snow, null, snowActive)
+                    ParticleLayer(theme.sprites, spriteImages, snowActive)
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .verticalScroll(rememberScrollState())
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        DialogOverlay(theme.dialog, avatarBitmap, accentColor, surfaceColor)
                         if (running) {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                            Text(progress?.phase ?: "Выполняется")
-                            Text(progress?.status ?: "Подготовка…")
                             Text(
-                                "Просмотрено: " + (progress?.scanned ?: 0) +
-                                    " · Подходит: " + (progress?.eligible ?: 0) +
-                                    " · Скопировано: " + (progress?.copied ?: 0) +
-                                    " · Пропущено: " + (progress?.skipped ?: 0)
+                                if (paused) "⏸ Пауза" else "Идёт копирование",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            savedConfig?.let { Text(it.sourceChatTitle + " → " + it.destinationChatTitle) }
+                            val scanning = p == null || p.phase == "Сканирование" || eligible == 0
+                            ElevatedCard(colors = cardColors) {
+                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (scanning) {
+                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    } else {
+                                        LinearProgressIndicator(
+                                            progress = { ((copied + skipped).toFloat() / eligible).coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                    Text(
+                                        if (scanning) "Подготовка…" else ((copied + skipped) * 100L / eligible).toString() + "%",
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(p?.phase ?: "Запуск", style = MaterialTheme.typography.titleSmall)
+                                    Text(p?.status ?: "Подготовка…", style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                StatTile((p?.scanned ?: 0).toString(), "просмотрено", Modifier.weight(1f))
+                                StatTile(eligible.toString(), "подходит", Modifier.weight(1f))
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                StatTile(copied.toString(), "скопировано", Modifier.weight(1f))
+                                StatTile(skipped.toString(), "пропущено", Modifier.weight(1f))
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedButton(
                                     onClick = {
                                         if (paused) {
@@ -1133,96 +1369,125 @@ private fun ArchiveApp(
                                             onPauseCopy()
                                             paused = true
                                         }
-                                    }
+                                    },
+                                    modifier = Modifier.weight(1f).height(48.dp)
                                 ) { Text(if (paused) "Продолжить" else "Пауза") }
-                                OutlinedButton(
-                                    onClick = {
-                                        onCancelCopy()
-                                        paused = false
-                                        status = "Остановка после текущего запроса…"
-                                    }
+                                Button(
+                                    onClick = { showStopConfirm = true },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier.weight(1f).height(48.dp)
                                 ) { Text("Остановить") }
                             }
-                        }
-
-                        if (!running && lastReport != null) {
-                            val report = lastReport!!
-                            val durationSeconds = ((report.finishedAtMillis - report.startedAtMillis).coerceAtLeast(0L) / 1000L)
-                            ElevatedCard(colors = cardColors) {
-                                Column(
-                                    Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Text("Отчёт о последнем копировании", style = MaterialTheme.typography.titleMedium)
-                                    Text("Результат: " + report.result)
-                                    if (report.sourceTitle.isNotBlank() || report.destinationTitle.isNotBlank()) {
-                                        Text((report.sourceTitle.ifBlank { "Источник" }) + " → " +
-                                            report.destinationTitle.ifBlank { "Назначение" })
-                                    }
-                                    Text("Просмотрено сообщений: " + report.scanned)
-                                    Text("Найдено подходящих: " + report.eligible)
-                                    Text("Успешно скопировано: " + report.copied)
-                                    Text("Не скопировано: " + report.skipped)
-                                    Text("Логических групп по 500: " + report.groupCount)
-                                    Text("Запросов отправки: " + report.batchCount)
-                                    if (report.notes.isNotBlank()) {
-                                        Text("Подробности:\n" + report.notes)
-                                    }
+                            Text(
+                                "Приложение можно свернуть: копирование идёт в фоне, в уведомлении есть кнопка «Остановить».",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = textColor.copy(alpha = 0.7f)
+                            )
+                        } else {
+                            val report = lastReport
+                            if (report == null) {
+                                Text("Отчёт", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                                Text(status)
+                            } else {
+                                val durationSeconds = ((report.finishedAtMillis - report.startedAtMillis).coerceAtLeast(0L) / 1000L)
+                                Text(
+                                    report.result,
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (report.result.startsWith("Ошибка")) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.primary
+                                )
+                                if (report.sourceTitle.isNotBlank() || report.destinationTitle.isNotBlank()) {
                                     Text(
-                                        "Время выполнения: " +
-                                            (durationSeconds / 60L) + " мин " +
-                                            (durationSeconds % 60L) + " сек."
+                                        (report.sourceTitle.ifBlank { "Источник" }) + " → " +
+                                            report.destinationTitle.ifBlank { "Назначение" }
                                     )
-                                    Text(
-                                        "Каждая группа отправляется несколькими запросами Telegram по 100 сообщений максимум.",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    StatTile(report.scanned.toString(), "просмотрено", Modifier.weight(1f))
+                                    StatTile(report.eligible.toString(), "подходит", Modifier.weight(1f))
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    StatTile(report.copied.toString(), "скопировано", Modifier.weight(1f))
+                                    StatTile(report.skipped.toString(), "не скопировано", Modifier.weight(1f))
+                                }
+                                ElevatedCard(colors = cardColors) {
+                                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        Text("Время: " + (durationSeconds / 60L) + " мин " + (durationSeconds % 60L) + " сек.")
+                                        Text("Логических групп по 500: " + report.groupCount)
+                                        Text("Запросов отправки: " + report.batchCount)
+                                        if (report.notes.isNotBlank()) {
+                                            Text("Подробности:\n" + report.notes)
+                                        }
+                                        Text(
+                                            "Каждая группа отправляется несколькими запросами Telegram по 100 сообщений максимум.",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = { showCopyScreen = false },
+                                    modifier = Modifier.weight(1f).height(48.dp)
+                                ) { Text("Закрыть") }
+                                if (savedTaskActive && savedConfig != null && connected) {
+                                    OutlinedButton(
+                                        onClick = { showCopyScreen = false; showResumeDialog = true },
+                                        modifier = Modifier.weight(1f).height(48.dp)
+                                    ) { Text("Продолжить") }
                                 }
                             }
                         }
-
-                        if (!running && savedTaskActive && savedConfig != null) {
-                            HorizontalDivider()
-                            Text(
-                                "Найдена незавершённая задача: " + savedConfig!!.sourceChatTitle +
-                                    " → " + savedConfig!!.destinationChatTitle,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            OutlinedButton(
-                                onClick = { showResumeDialog = true },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = connected
-                            ) { Text("Продолжить сохранённую задачу") }
-                            OutlinedButton(
-                                onClick = {
-                                    onClearSavedTask()
-                                    savedConfig = null
-                                    savedTaskActive = false
-                                    status = "Сохранённая задача удалена"
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("Сбросить сохранённую задачу") }
-                        }
                     }
                 }
-
-                AppearanceCard(theme = theme, cardColors = cardColors, onUpdate = updateTheme)
-
-                Text(
-                    "Приложение копирует только историю, доступную этому аккаунту. Оно не обходит ограничения доступа Telegram. При FLOOD_WAIT отправка приостанавливается на срок, заданный сервером.",
-                    style = MaterialTheme.typography.bodySmall
-                )
             }
         }
-        ParticleLayer(theme.snow, null, snowActive)
-        ParticleLayer(theme.sprites, spriteImages, snowActive)
-        DialogOverlay(
-            theme.dialog, avatarBitmap, accentColor, surfaceColor,
-            Modifier
-                .align(if (theme.dialog.atTop) Alignment.TopCenter else Alignment.BottomCenter)
-                .systemBarsPadding()
-        )
       }
+      }
+
+        if (showConfirm) {
+            AlertDialog(
+                onDismissRequest = { showConfirm = false },
+                title = { Text("Начать копирование?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(confirmSummary())
+                        SettingToggle(
+                            "У меня есть разрешение копировать сообщения из выбранной группы",
+                            permissionConfirmed
+                        ) { permissionConfirmed = it }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { showConfirm = false; beginCopy() },
+                        enabled = permissionConfirmed
+                    ) { Text("Начать") }
+                },
+                dismissButton = { TextButton(onClick = { showConfirm = false }) { Text("Отмена") } }
+            )
+        }
+
+        if (showStopConfirm) {
+            AlertDialog(
+                onDismissRequest = { showStopConfirm = false },
+                title = { Text("Остановить копирование?") },
+                text = { Text("Прогресс сохранится, позже можно продолжить с того же места.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showStopConfirm = false
+                        onCancelCopy()
+                        paused = false
+                        status = "Остановка после текущего запроса…"
+                    }) { Text("Остановить") }
+                },
+                dismissButton = { TextButton(onClick = { showStopConfirm = false }) { Text("Продолжить копирование") } }
+            )
+        }
 
         if (showSourceChats) {
             ChoiceDialog(

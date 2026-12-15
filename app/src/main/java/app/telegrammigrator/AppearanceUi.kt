@@ -141,7 +141,6 @@ internal fun AppearanceCard(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var open by remember { mutableStateOf(false) }
 
     val spriteBitmaps by rememberBitmaps(context, theme.spriteFiles)
     val avatarBitmap by rememberBitmap(context, theme.dialog.avatarFile)
@@ -187,23 +186,27 @@ internal fun AppearanceCard(
 
     ElevatedCard(colors = cardColors) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable { open = !open },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("Оформление", style = MaterialTheme.typography.titleLarge)
-                Text(if (open) "▲" else "▼", style = MaterialTheme.typography.titleLarge)
-            }
-            if (!open) {
-                Text("Цвета, фон, снег, свои спрайты и диалоговое окно.", style = MaterialTheme.typography.bodySmall)
-                return@Column
-            }
-
             // ---------------------------------------------------------- цвета
             Text("Цвета", style = MaterialTheme.typography.titleMedium)
+            Text("Цвет текста", style = MaterialTheme.typography.bodyMedium)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    "Белый" to 0xFFFFFFFF.toInt(),
+                    "Светлый" to 0xFFE6E1E5.toInt(),
+                    "Тёплый" to 0xFFFFE9D6.toInt(),
+                    "Холодный" to 0xFFD6EBFF.toInt(),
+                    "Серый" to 0xFFB5B5B5.toInt(),
+                    "Тёмный" to 0xFF1B1B1F.toInt(),
+                    "Акцент" to theme.accent
+                ).forEach { (name, color) ->
+                    FilterChip(
+                        selected = theme.textColor == color,
+                        onClick = { onUpdate { it.copy(textColor = color) } },
+                        label = { Text(name) }
+                    )
+                }
+            }
+            ColorField("Цвет текста (HEX)", theme.textColor) { c -> onUpdate { it.copy(textColor = c) } }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PALETTES.forEach { p ->
                     FilterChip(

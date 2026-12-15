@@ -77,6 +77,7 @@ internal data class DialogCfg(
 
 internal data class ThemeSettings(
     val accent: Int,
+    val textColor: Int,
     val surface: Int,
     val cardAlpha: Float,
     val bgMode: Int,        // 0 = цвет, 1 = градиент, 2 = картинка
@@ -91,7 +92,7 @@ internal data class ThemeSettings(
     val dialog: DialogCfg
 ) {
     fun toJson(): String = JSONObject()
-        .put("accent", accent).put("surface", surface).put("cardAlpha", cardAlpha.toDouble())
+        .put("accent", accent).put("textColor", textColor).put("surface", surface).put("cardAlpha", cardAlpha.toDouble())
         .put("bgMode", bgMode).put("bg1", bg1).put("bg2", bg2).put("bgImage", bgImage)
         .put("bgDim", bgDim.toDouble())
         .put("snow", snow.toJson()).put("sprites", sprites.toJson())
@@ -103,6 +104,7 @@ internal data class ThemeSettings(
     companion object {
         val DEFAULT = ThemeSettings(
             accent = 0xFFD0BCFF.toInt(),
+            textColor = 0xFFE6E1E5.toInt(),
             surface = 0xFF1C1B1F.toInt(),
             cardAlpha = 0.88f,
             bgMode = 1,
@@ -133,6 +135,7 @@ internal data class ThemeSettings(
                 val files = j.optJSONArray("spriteFiles")
                 ThemeSettings(
                     accent = j.optInt("accent", d.accent),
+                    textColor = j.optInt("textColor", d.textColor),
                     surface = j.optInt("surface", d.surface),
                     cardAlpha = j.optDouble("cardAlpha", d.cardAlpha.toDouble()).toFloat().coerceIn(0.3f, 1f),
                     bgMode = j.optInt("bgMode", d.bgMode).coerceIn(0, 2),
